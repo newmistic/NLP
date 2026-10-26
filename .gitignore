@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/rooms/*
+!data/rooms/.gitkeep
+data/resume/
+agents/*/workspace/**
+!agents/*/workspace/.gitkeep
+agents/*/memory/**
+!agents/*/memory/.gitkeep

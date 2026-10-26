@@ -1,0 +1,10 @@
+{
+  "id": "msg_7f3a",
+  "room_id": "room_group",
+  "sender": { "id": "agent:planner", "kind": "agent", "name": "Planner" },
+  "kind": "delegation",
+  "content": "请 Researcher 查实现方案，结论发回群里。",
+  "reply_to": "msg_7f39",
+  "task_id": "task_01",
+  "created_at": "2026-10-24T10:05:00+08:00"
+}

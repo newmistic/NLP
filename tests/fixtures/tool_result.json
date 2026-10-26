@@ -1,0 +1,12 @@
+{
+  "id": "tool_01",
+  "task_id": "task_01",
+  "agent": "agent:researcher",
+  "tool": "search",
+  "ok": true,
+  "output": "检索到 3 条与实现方案相关的摘要。",
+  "error": null,
+  "artifacts": ["notes/pricing.md"],
+  "started_at": "2026-10-24T10:06:00+08:00",
+  "finished_at": "2026-10-24T10:06:02+08:00"
+}

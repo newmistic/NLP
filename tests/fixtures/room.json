@@ -1,0 +1,17 @@
+{
+  "id": "room_group",
+  "kind": "group",
+  "title": "全员群聊",
+  "scene": "build_team",
+  "members": [
+    { "id": "human:yan", "kind": "human", "name": "yan" },
+    { "id": "agent:planner", "kind": "agent", "name": "Planner" },
+    { "id": "agent:researcher", "kind": "agent", "name": "Researcher" },
+    { "id": "agent:coder", "kind": "agent", "name": "Coder" },
+    { "id": "agent:reviewer", "kind": "agent", "name": "Reviewer" }
+  ],
+  "status": "active",
+  "pause": null,
+  "created_at": "2026-10-24T10:00:00+08:00",
+  "updated_at": "2026-10-24T10:00:00+08:00"
+}

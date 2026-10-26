@@ -1,0 +1,13 @@
+{
+  "id": "task_01",
+  "room_id": "room_group",
+  "parent_id": null,
+  "title": "查出实现方案",
+  "goal": "根据需求给出可执行的实现方案，写成 markdown",
+  "assignee": "agent:researcher",
+  "status": "running",
+  "created_by": "agent:planner",
+  "result": null,
+  "created_at": "2026-10-24T10:05:00+08:00",
+  "updated_at": "2026-10-24T10:05:00+08:00"
+}

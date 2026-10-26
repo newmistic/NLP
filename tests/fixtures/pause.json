@@ -1,0 +1,8 @@
+{
+  "reason": "permission",
+  "question": "coder 要删除 workspace 里的 draft.md，是否允许？",
+  "asked_by": "agent:coder",
+  "task_id": "task_09",
+  "pending_action": { "tool": "delete_file", "path": "draft.md" },
+  "created_at": "2026-10-24T10:20:00+08:00"
+}
