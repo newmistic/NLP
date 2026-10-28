@@ -27,9 +27,8 @@ from src.session.api import (
     update_message,
     upsert_task,
 )
-from src.tools import run as run_tool
+from src.tools import GATED, run as run_tool
 
-GATED = {"delete_file", "git_push"}
 _stops: dict[str, threading.Event] = {}
 _jobs: dict[str, threading.Thread] = {}
 _halted: set[str] = set()

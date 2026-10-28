@@ -213,4 +213,4 @@ pytest
 
 页面在保存人的发言后，在后台调用 `handle_turn(room_id)`，好让回复一条一条出现。单聊只让该房间的那一个智能体发言。群聊按上面的固定顺序推进。
 
-已有工具：`search`、`read_file`、`write_file`、`list_files`、`delete_file`、`run_python`、`git_commit`、`git_push`。每个智能体只能碰自己的 `agents/<名字>/workspace/`。评审时由调度器读取 Coder 工作目录里的文件内容，再交给 Reviewer，Reviewer 自己的工具仍然进不了那个目录。
+已有工具：`search`、`fetch_url`、`read_file`、`write_file`、`append_file`、`edit_file`、`list_files`、`delete_file`、`run_python`、`run_tests`、`git_commit`、`git_push`。文档类产出只用 `.md` 和 `.txt`，`write_file` 和 `append_file` 会拒绝 `.pdf`、`.docx`、`.pptx` 等专有格式。每个智能体只能碰自己的 `agents/<名字>/workspace/`。评审时由调度器读取 Coder 工作目录里的文件内容，再交给 Reviewer，Reviewer 自己的工具仍然进不了那个目录。
