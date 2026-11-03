@@ -14,19 +14,18 @@ from src.agents import FOLDERS, load_profile
 from src.context import build
 from src.llm import LLMError, iter_content
 from src.memory import add_lesson
-from src.models import RoomPaused, Task
+from src.models import RoomPaused
 from src.session import store
 from src.session.api import (
     delete_message,
     get_room,
     list_messages,
-    list_tasks,
     pause_room,
     post_message,
     set_status,
     update_message,
-    upsert_task,
 )
+from src.task_dispatcher import DispatchError, TaskDispatcher
 from src.tools import GATED, run as run_tool
 
 _stops: dict[str, threading.Event] = {}
@@ -78,6 +77,8 @@ def handle_turn(room_id: str) -> None:
     messages = list_messages(room_id)
     if not messages or messages[-1].sender.kind != "human":
         return
+    if room.status in {"done", "stopped"} and messages[-1].kind != "answer":
+        set_status(room_id, "active", "New task started")
     if room_id not in _stops:
         _stops[room_id] = threading.Event()
     _halted.discard(room_id)
@@ -173,123 +174,161 @@ def _emit_pause(
     return True
 
 
-def _run_private(room_id: str) -> None:
+def _run_private(room_id: str, continuation: dict[str, Any] | None = None) -> None:
     room = get_room(room_id)
     agent = next(member for member in room.members if member.kind == "agent")
-    action = _run_agent(room_id, agent.id, "Reply to the latest human message. Stay in your role.", max_steps=4)
+    action = _run_agent(
+        room_id, agent.id, "Reply to the latest human message. Stay in your role.",
+        max_steps=4, continuation=continuation,
+    )
     if action is None:
         return
     _keep_or_emit(room_id, agent, "chat", _as_text(action), action)
 
 
-def _run_group(room_id: str) -> None:
+def _run_group(room_id: str, continuation: dict[str, Any] | None = None) -> None:
+    state = _load_group(room_id)
+    if state:
+        _drive_group(room_id, state, continuation)
+        return
     plan = _run_agent(
         room_id,
         "agent:planner",
         "Read the latest human task. If it is unclear, pause. If it is clear, output plan.",
         expect="plan",
         max_steps=2,
+        continuation=continuation,
     )
     if plan is None:
         return
-    summary = str(plan.get("summary") or "Task split")
-    research = str(plan.get("research") or "Look up what the task needs")
-    code = str(plan.get("code") or "Implement a runnable script from the research")
+    dispatcher = TaskDispatcher(room_id)
+    group = dispatcher.create(plan)
     room = get_room(room_id)
     planner = room.member_by_id("agent:planner")
     assert planner is not None
-    parent = upsert_task(_task(room_id, summary, "agent:planner", "agent:planner", None))
-    if not _keep_or_emit(room_id, planner, "task", summary, plan, task_id=parent.id):
-        return
-    research_task = upsert_task(_task(room_id, research, "agent:researcher", "agent:planner", parent.id))
-    code_task = upsert_task(_task(room_id, code, "agent:coder", "agent:planner", parent.id))
-    if not _emit(
-        room_id,
-        planner,
-        "delegation",
-        f"Researcher: {research}",
-        task_id=research_task.id,
-    ):
-        return
-    if not _emit(
-        room_id,
-        planner,
-        "delegation",
-        f"Coder: {code}",
-        task_id=code_task.id,
-    ):
-        return
+    request = next(message for message in reversed(list_messages(room_id))
+                   if message.sender.kind == "human")
+    state = {"request_id": request.id, "parent_id": group.parent.id,
+             "revisions": 0, "revision_notes": ""}
+    _save_group(room_id, state)
+    if _keep_or_emit(room_id, planner, "task", group.parent.goal, plan, task_id=group.parent.id):
+        _drive_group(room_id, state)
 
-    research_action = _run_agent(
-        room_id,
-        "agent:researcher",
-        f"Finish the research. Write notes.md if it helps, then reply. Task: {research}",
-        max_steps=3,
-    )
-    if research_action is None:
-        return
-    researcher = get_room(room_id).member_by_id("agent:researcher")
-    assert researcher is not None
-    research_text = _as_text(research_action)
-    if not _keep_or_emit(
-        room_id, researcher, "chat", research_text, research_action, task_id=research_task.id
-    ):
-        return
-    _finish_task(research_task, research_text)
 
-    coder_text = _coder_pass(room_id, code, research_text, code_task.id)
-    if coder_text is None:
+def _drive_group(
+    room_id: str, state: dict[str, Any], continuation: dict[str, Any] | None = None,
+) -> None:
+    """Continue the saved plan, reusing its task ids after a human pause."""
+    dispatcher = TaskDispatcher.load(room_id, state["parent_id"])
+    current = dispatcher.snapshot()
+    if current.parent.status == "failed" and current.review.status == "failed":
+        if _continue(room_id):
+            _ask_delivery(room_id, state, passed=False)
         return
-    reviewed = _review(room_id, code, coder_text)
-    if reviewed is None or get_room(room_id).pause is not None:
-        return
-    passed, review = reviewed
-    if not passed:
-        reviewer = get_room(room_id).member_by_id("agent:reviewer")
-        assert reviewer is not None
-        if not _emit(
-            room_id,
-            reviewer,
-            "delegation",
-            f"Review failed. Coder should revise: {review}",
-            task_id=code_task.id,
-        ):
+    continuation = continuation or state.get("continuation")
+    for task in dispatcher.snapshot().children:
+        if task.status == "blocked":
+            dispatcher.resume_task(task.id)
+            break
+        if task.status == "running":
+            # A worker interrupted before recording its result is retried, not completed.
+            dispatcher.block(task.id, "Execution interrupted")
+            dispatcher.resume_task(task.id)
+            break
+    while _continue(room_id):
+        task = dispatcher.start_next()
+        if task is None:
+            break
+        try:
+            group = dispatcher.snapshot()
+            if task.assignee == "agent:reviewer":
+                reviewed = _review(
+                    room_id,
+                    f"{group.code.goal}\nReview instructions: {task.goal}\n"
+                    f"Research notes: {group.research.result or ''}",
+                    group.code.result or "", task.id, continuation,
+                )
+                action = reviewed
+            else:
+                if task.assignee == "agent:researcher":
+                    instruction = f"Finish the research. Write notes.md if it helps, then reply. Task: {task.goal}"
+                    steps = 3
+                else:
+                    instruction = (
+                        f"Implement this in your own workspace. Task: {task.goal}\n"
+                        f"Reference: {group.research.result or ''}"
+                    )
+                    if state.get("revision_notes"):
+                        instruction += f"\nRevision notes: {state['revision_notes']}"
+                    steps = 6
+                action = _run_agent(
+                    room_id, task.assignee, instruction, max_steps=steps,
+                    task_id=task.id, continuation=continuation,
+                )
+                if action is not None:
+                    if not any(isinstance(action.get(field), str) and action[field].strip()
+                               for field in ("content", "summary")):
+                        raise LLMError("Agent returned no conclusion")
+                    member = get_room(room_id).member_by_id(task.assignee)
+                    if not _keep_or_emit(room_id, member, "chat", _as_text(action), action, task_id=task.id):
+                        action = None
+            if action is None:
+                room = get_room(room_id)
+                reason = room.pause.question if room.pause else "Execution interrupted; send a message to continue"
+                dispatcher.block(task.id, reason)
+                return
+            continuation = None
+            state.pop("continuation", None)
+            if task.assignee == "agent:reviewer":
+                passed, review = action
+                if not passed:
+                    if state["revisions"] < 1:
+                        dispatcher.request_revision(task.id, review)
+                        state["revisions"] += 1
+                        state["revision_notes"] = review
+                        _save_group(room_id, state)
+                        reviewer = get_room(room_id).member_by_id("agent:reviewer")
+                        _emit(room_id, reviewer, "delegation",
+                              f"Review failed. Coder should revise: {review}", task_id=group.code.id)
+                        continue
+                    dispatcher.fail(task.id, review)
+                    _ask_delivery(room_id, state, passed=False)
+                    return
+                dispatcher.complete(task.id, review)
+            else:
+                dispatcher.complete(task.id, _as_text(action))
+            _save_group(room_id, state)
+        except RoomPaused:
+            dispatcher.block(task.id, "Waiting for human input")
             return
-        coder_text = _coder_pass(room_id, f"{code}\nRevision notes: {review}", research_text, code_task.id)
-        if coder_text is None:
+        except Exception as exc:
+            # Record the stage that failed; do not advance its dependents.
+            current = dispatcher.snapshot()
+            worker = next(item for item in current.children if item.id == task.id)
+            if current.parent.status == "running" and worker.status == "running":
+                dispatcher.fail(task.id, f"{type(exc).__name__}: {exc}")
+            _clear_group(room_id)
+            _clear_pending(room_id)
+            _say_status(room_id, f"Failed: {task.assignee}: {exc}")
             return
-        reviewed = _review(room_id, code, coder_text)
-        if reviewed is None or get_room(room_id).pause is not None:
-            return
-        passed, review = reviewed
-    question = "Deliver this result?" if passed else "Review failed. Deliver anyway?"
-    _save_pending(room_id, {"type": "deliver", "summary": summary, "passed": passed})
+    group = dispatcher.snapshot()
+    if all(task.status == "done" for task in group.children) and _continue(room_id):
+        _ask_delivery(room_id, state, passed=True)
+
+
+def _ask_delivery(room_id: str, state: dict[str, Any], *, passed: bool) -> None:
+    group = TaskDispatcher.load(room_id, state["parent_id"]).snapshot()
+    pending = {"type": "deliver", "parent_id": group.parent.id,
+               "summary": group.parent.goal, "passed": passed}
+    _save_pending(room_id, pending)
     _emit_pause(
         room_id,
         reason="permission",
-        question=question,
+        question="Deliver this result?" if passed else "Review failed. Deliver anyway?",
         asked_by="agent:reviewer",
-        task_id=parent.id,
-        pending_action={"action": "deliver", "summary": summary},
+        task_id=group.parent.id,
+        pending_action={"action": "deliver", "summary": group.parent.goal},
     )
-
-
-def _coder_pass(room_id: str, code: str, research_text: str, task_id: str) -> str | None:
-    action = _run_agent(
-        room_id,
-        "agent:coder",
-        f"Implement this in your own workspace. Task: {code}\nReference: {research_text}",
-        max_steps=6,
-    )
-    if action is None:
-        return None
-    text = _as_text(action)
-    coder = get_room(room_id).member_by_id("agent:coder")
-    assert coder is not None
-    if not _keep_or_emit(room_id, coder, "chat", text, action, task_id=task_id):
-        return None
-    _finish_task_by_id(room_id, task_id, text)
-    return text
 
 
 def _coder_snapshot() -> str:
@@ -306,7 +345,10 @@ def _coder_snapshot() -> str:
     return "\n".join(chunks)[:4000]
 
 
-def _review(room_id: str, code: str, coder_text: str) -> tuple[bool, str] | None:
+def _review(
+    room_id: str, code: str, coder_text: str, task_id: str | None = None,
+    continuation: dict[str, Any] | None = None,
+) -> tuple[bool, str] | None:
     files = _coder_snapshot()
     action = _run_agent(
         room_id,
@@ -316,14 +358,16 @@ def _review(room_id: str, code: str, coder_text: str) -> tuple[bool, str] | None
         f"Task: {code}\nCoder's note: {coder_text}\nCoder's files:\n{files}",
         expect="review",
         max_steps=2,
+        task_id=task_id,
+        continuation=continuation,
     )
     if action is None:
         return None
-    passed = bool(action.get("passed"))
+    passed = action.get("passed") is True
     content = str(action.get("content") or _as_text(action))
     reviewer = get_room(room_id).member_by_id("agent:reviewer")
     assert reviewer is not None
-    if not _keep_or_emit(room_id, reviewer, "chat", content, action):
+    if not _keep_or_emit(room_id, reviewer, "chat", content, action, task_id=task_id):
         return None
     return passed, content
 
@@ -376,6 +420,7 @@ def _model_action(
     member: Any,
     messages: list[dict[str, str]],
     expect: str,
+    task_id: str | None = None,
 ) -> dict[str, Any] | None:
     parts: list[str] = []
     draft_id: str | None = None
@@ -396,7 +441,7 @@ def _model_action(
         if draft_id is not None and not force and now - last_flush < 0.08:
             return
         if draft_id is None:
-            message = post_message(room_id, member, kind, visible, elapsed_ms=elapsed())
+            message = post_message(room_id, member, kind, visible, task_id=task_id, elapsed_ms=elapsed())
             draft_id = message.id
         else:
             update_message(room_id, draft_id, content=visible, elapsed_ms=elapsed())
@@ -448,19 +493,36 @@ def _run_agent(
     instruction: str,
     expect: str = "reply",
     max_steps: int = 4,
+    task_id: str | None = None,
+    continuation: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     profile = load_profile(agent_id)
     member = get_room(room_id).member_by_id(agent_id)
     if member is None:
         raise RuntimeError(f"{agent_id} is not in this room")
     extra = ""
-    for step in range(max_steps):
+    if continuation:
+        instruction = continuation["instruction"]
+        expect = continuation["expect"]
+        max_steps = continuation["max_steps"]
+        extra = continuation.get("extra", "")
+
+    def checkpoint(remaining: int) -> dict[str, Any]:
+        return {"instruction": instruction, "expect": expect,
+                "max_steps": remaining, "extra": extra, "task_id": task_id}
+
+    for step in range(max_steps + 1):
         if not _continue(room_id):
             return None
-        action = _model_action(room_id, member, build(agent_id, room_id, instruction + extra), expect)
+        suffix = "\nNo more tool calls. Reply with a summary." if step == max_steps else ""
+        action = _model_action(
+            room_id, member, build(agent_id, room_id, instruction + extra + suffix), expect, task_id,
+        )
         if action is None:
             return None
         if action["type"] == "tool":
+            if step == max_steps:
+                raise LLMError("Agent exhausted its tool budget without a final response")
             if expect == "review":
                 extra += (
                     "\nDo not call tools. The Coder workspace is already included. "
@@ -475,80 +537,78 @@ def _run_agent(
             if name in GATED:
                 _save_pending(
                     room_id,
-                    {"type": "tool", "agent_id": agent_id, "name": name, "args": args},
+                    {"type": "tool", "agent_id": agent_id, "name": name, "args": args,
+                     "continuation": checkpoint(max_steps - step - 1)},
                 )
                 _emit_pause(
                     room_id,
                     reason="permission",
                     question=f"Allow {member.name} to run {name}?",
                     asked_by=agent_id,
-                    task_id=None,
+                    task_id=task_id,
                     pending_action={"tool": name, **args},
                 )
                 return None
-            if step == max_steps - 1:
-                extra += "\nNo more tool calls. Reply with a summary."
-                break
             result = run_tool(agent_id, name, args)
-            if not _emit(room_id, member, "tool_result", f"{name}: {result[:500]}"):
+            if not _emit(room_id, member, "tool_result", f"{name}: {result[:500]}", task_id=task_id):
                 return None
             extra += f"\nResult from {name}:\n{result[:1500]}"
             continue
         if action["type"] == "pause":
             question = str(action.get("question") or "Need more information")
-            _save_pending(room_id, {"type": "question", "agent_id": agent_id})
+            _save_pending(room_id, {"type": "question", "agent_id": agent_id,
+                                    "continuation": checkpoint(max_steps - step)})
             _emit_pause(
                 room_id,
                 reason="clarify",
                 question=question,
                 asked_by=agent_id,
-                task_id=None,
+                task_id=task_id,
                 pending_action={"action": "clarify"},
             )
             return None
         return action
-    if not _continue(room_id):
-        return None
-    return _model_action(
-        room_id,
-        member,
-        build(agent_id, room_id, instruction + extra + "\nNo more tool calls. Reply with a summary."),
-        expect,
-    )
+    raise LLMError("Agent did not return a final response")
 
 
 def _finish_pending(room_id: str, answer: str) -> None:
     pending = _load_pending(room_id)
+    if pending.get("type") in {"question", "tool"}:
+        _validate_pending_stage(room_id, pending)
     _clear_pending(room_id)
     if pending.get("type") == "deliver":
-        _finish_delivery(room_id, answer, str(pending.get("summary") or ""))
+        _finish_delivery(room_id, answer, pending)
         return
     if pending.get("type") == "tool":
         _finish_tool(room_id, answer, pending)
         return
-    room = get_room(room_id)
-    if room.kind == "private":
-        _run_private(room_id)
-    else:
-        _run_group(room_id)
+    _resume_after_pause(room_id, pending, f"\nHuman clarification: {answer}")
 
 
-def _finish_delivery(room_id: str, answer: str, summary: str) -> None:
+def _finish_delivery(room_id: str, answer: str, pending: dict[str, Any]) -> None:
     room = get_room(room_id)
     planner = room.member_by_id("agent:planner")
     assert planner is not None
+    parent_id = pending.get("parent_id")
+    if not parent_id:
+        _emit(room_id, planner, "chat", "This older delivery request has no task id. Please start a new task.")
+        return
+    dispatcher = TaskDispatcher.load(room_id, parent_id)
     if not _approved(answer):
+        dispatcher.decline_delivery()
+        _clear_group(room_id)
         _emit(room_id, planner, "chat", "Not delivering yet.")
         return
-    for task in list_tasks(room_id):
-        if task.status not in {"done", "failed"}:
-            task.status = "done"
-            task.result = "Delivery confirmed"
-            upsert_task(task)
+    if pending.get("passed") is not True:
+        _clear_group(room_id)
+        set_status(room_id, "stopped", "Result delivered with failed review; task remains failed")
+        return
+    dispatcher.finish_after_approval(True)
+    _clear_group(room_id)
     for agent_id in FOLDERS:
         add_lesson(
             agent_id,
-            task=summary,
+            task=str(pending.get("summary") or ""),
             outcome="Delivery confirmed",
             next_time=load_profile(agent_id).summary,
         )
@@ -560,49 +620,57 @@ def _finish_tool(room_id: str, answer: str, pending: dict[str, Any]) -> None:
     member = get_room(room_id).member_by_id(agent_id)
     assert member is not None
     if not _approved(answer):
+        extra = f"\nThe human denied {pending['name']}. Do not run it; find an alternative or explain the limitation."
         _emit(room_id, member, "chat", "This action was not approved.")
+    else:
+        try:
+            result = run_tool(agent_id, str(pending["name"]), pending.get("args") or {}, approved=True)
+        except Exception as exc:
+            result = f"Tool failed: {type(exc).__name__}: {exc}"
+        extra = f"\nResult from approved {pending['name']}:\n{result[:1500]}"
+        task_id = (pending.get("continuation") or {}).get("task_id")
+        _emit(room_id, member, "tool_result", f"{pending['name']}: {result[:500]}", task_id=task_id)
+    _resume_after_pause(room_id, pending, extra)
+
+
+def _resume_after_pause(room_id: str, pending: dict[str, Any], extra: str) -> None:
+    continuation = dict(pending.get("continuation") or {})
+    if continuation:
+        continuation["extra"] = continuation.get("extra", "") + extra
+    room = get_room(room_id)
+    if room.kind == "private":
+        _run_private(room_id, continuation or None)
         return
-    result = run_tool(agent_id, str(pending["name"]), pending.get("args") or {}, approved=True)
-    if not _emit(room_id, member, "tool_result", f"{pending['name']}: {result[:500]}"):
+    state = _load_group(room_id)
+    if state and continuation:
+        group = TaskDispatcher.load(room_id, state["parent_id"]).snapshot()
+        task = next((item for item in group.children if item.id == continuation.get("task_id")), None)
+        if task is None or task.assignee != pending.get("agent_id"):
+            raise DispatchError("Pending action does not belong to the active task")
+        state["continuation"] = continuation
+        _save_group(room_id, state)
+    _run_group(room_id, continuation or None)
+
+
+def _validate_pending_stage(room_id: str, pending: dict[str, Any]) -> None:
+    """Check stage identity before executing a human-approved tool."""
+    room = get_room(room_id)
+    if room.kind != "group":
         return
-    action = _run_agent(room_id, agent_id, f"The tool has finished. Result: {result[:1000]}. Reply with a summary.")
-    if action is not None:
-        _emit(room_id, member, "chat", _as_text(action))
-
-
-def _finish_task(task: Task, result: str) -> None:
-    task.status = "done"
-    task.result = result[:500]
-    upsert_task(task)
-
-
-def _finish_task_by_id(room_id: str, task_id: str, result: str) -> None:
-    for task in list_tasks(room_id):
-        if task.id == task_id:
-            _finish_task(task, result)
+    state = _load_group(room_id)
+    continuation = pending.get("continuation") or {}
+    if not state:
+        if pending.get("agent_id") == "agent:planner" and not continuation.get("task_id"):
             return
-
-
-def _task(
-    room_id: str,
-    title: str,
-    assignee: str,
-    created_by: str,
-    parent_id: str | None,
-) -> Task:
-    return Task(
-        id="",
-        room_id=room_id,
-        parent_id=parent_id,
-        title=title[:80],
-        goal=title,
-        assignee=assignee,
-        status="running",
-        created_by=created_by,
-        result=None,
-        created_at="",
-        updated_at="",
-    )
+        raise DispatchError("This pending stage has no active plan. Please start a new task.")
+    group = TaskDispatcher.load(room_id, state["parent_id"]).snapshot()
+    task = next((item for item in group.children if item.id == continuation.get("task_id")), None)
+    if (task is None or task.assignee != pending.get("agent_id")
+            or task.status != "blocked" or group.parent.status != "running"):
+        raise DispatchError("Pending action does not belong to the blocked task")
+    answer = list_messages(room_id)[-1]
+    if answer.kind != "answer" or answer.task_id != task.id:
+        raise DispatchError("The human answer does not match this task's pause")
 
 
 def _finish_action(action: dict[str, Any], expect: str) -> dict[str, Any]:
@@ -615,7 +683,8 @@ def _finish_action(action: dict[str, Any], expect: str) -> dict[str, Any]:
         }
     if expect == "review" and action["type"] != "review":
         content = _as_text(action)
-        return {"type": "review", "passed": "not pass" not in content.lower(), "content": content}
+        return {"type": "review", "passed": False,
+                "content": f"Review requires JSON with boolean passed. Reviewer replied: {content}"}
     return action
 
 
@@ -628,14 +697,10 @@ def _as_text(action: dict[str, Any]) -> str:
 
 
 def _approved(text: str) -> bool:
-    folded = text.lower()
-    if any(word in folded for word in ("do not", "don't", "refuse", "reject")):
-        return False
-    if any(word in text for word in ("不允许", "不可以", "不要", "拒绝", "不交付")):
-        return False
-    if any(word in folded for word in ("yes", "approve", "deliver", "ok")):
-        return True
-    return any(word in text for word in ("允许", "可以", "同意", "交付"))
+    return text.strip().casefold().strip(".!。！") in {
+        "yes", "y", "approve", "approved", "allow", "deliver", "ok", "okay",
+        "是", "好", "允许", "可以", "同意", "交付",
+    }
 
 
 def _parse_action(raw: str) -> dict[str, Any]:
@@ -676,6 +741,33 @@ def _clear_pending(room_id: str) -> None:
     path = _pending_path(room_id)
     if path.exists():
         path.unlink()
+
+
+def _group_path(room_id: str) -> Path:
+    return _pending_path(room_id).with_suffix(".group.json")
+
+
+def _save_group(room_id: str, state: dict[str, Any]) -> None:
+    path = _group_path(room_id)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _load_group(room_id: str) -> dict[str, Any]:
+    path = _group_path(room_id)
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text(encoding="utf-8"))
+    # A new conversation in the same room must not resume an archived plan.
+    if not any(message.id == state.get("request_id") for message in list_messages(room_id)):
+        _clear_group(room_id)
+        return {}
+    return state
+
+
+def _clear_group(room_id: str) -> None:
+    _group_path(room_id).unlink(missing_ok=True)
 
 
 def _say_status(room_id: str, note: str) -> None:
