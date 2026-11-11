@@ -38,7 +38,7 @@ def test_page_private_group_and_pause(tmp_path: Path):
     set_complete(_fake)
     try:
         app_path = Path(__file__).resolve().parents[1] / "src" / "ui" / "app.py"
-        app = AppTest.from_file(app_path)
+        app = AppTest.from_file(str(app_path))
         app.run(timeout=30)
         assert not app.exception
 

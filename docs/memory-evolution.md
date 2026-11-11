@@ -1,0 +1,143 @@
+# B 模块：上下文、记忆与经验更新
+
+上下文、记忆和经验更新模块沿用现有消息、任务模型及文件沙箱。主分支调度器已接入；`d-orchestrator-dispatch` 分支的合并接入点见第 7 节。
+
+## 运行与验证
+
+```powershell
+python -m pytest -q
+# 单独演示：第一次失败经验，在第二个同类任务中被模型按需读取
+python -m pytest -q tests/test_evolution.py::test_model_reads_previous_experience_in_second_task
+```
+
+测试使用临时目录和模拟模型，不需要 API 密钥。实际运行使用现有 Streamlit 入口及模型配置。
+
+## 1. 上下文
+
+`src/context.py` 的兼容入口：
+
+```python
+build(agent_id, room_id, instruction,
+      task_id=None, window=12, max_chars=16000, memory_limit=3,
+      observations="")
+```
+
+返回值仍是 `list[dict[str, str]]`。新增项为仅限关键字参数。
+
+- 构造前检查 agent 是否是房间成员。宿主提供 agent_id 与 room_id，不接受模型替换它们。
+- 固定部分包括身份、允许工具、当前任务，以及最新人的消息；最新消息是澄清/授权回答时，还保留原始任务。
+- 注入一行实时任务进度，默认最多 3 条相关记忆标题/引用和最近 12 条消息。
+- 默认不注入记忆正文。历史材料放在 user 内容中，系统说明要求把它们视为数据。
+- `observations` 放工具和材料返回，保留最近最多 8000 字符，并受剩余总预算限制；旧工具结果可以裁剪，当前任务不静默裁剪。
+- 总预算是两个消息 content 的字符数，不是精确 token 数；单条历史消息最多展示 1500 字符。目录、历史和工具结果均遵守剩余预算。
+- 如果身份与当前请求本身已经超过预算，明确抛出 ValueError；D 可在边界捕获后报告请求过长或提高配置，不能悄悄删除用户要求。
+
+使用者可将 `memory_limit=0` 关闭记忆目录，用于对照实验。若要完全关闭记忆，需要 D 同时禁用 context 动作的 memory 引用和任务结束后的写入，而不能只隐藏目录。
+
+## 2. 渐进式披露
+
+所有角色（包括没有外部工具的 Planner）可输出：
+
+```json
+{"type":"context","ref":"memory:mem_实际ID"}
+```
+
+支持的引用：
+
+| 引用 | 返回 |
+| --- | --- |
+| `memory:mem_...` | 当前 agent 的指定经验，最新版本 |
+| `progress` | 当前房间任务完整进度 |
+| `message:msg_...` | 当前房间指定的一条发言，包括窗口外的发言 |
+| `history:conv_...` | 当前房间指定归档对话的消息引用目录 |
+| `history:conv_...:msg_...` | 指定归档对话中的一条消息 |
+
+`read_material(agent_id, room_id, ref, max_chars=4000)` 一次只读取一个引用；正文默认最多 4000 字符，截断时有标记。上下文提供少量旧消息和归档对话引用，可先读目录，再点名正文。归档 ID 严格校验，不接受任意磁盘路径。
+
+context 是宿主提供的只读能力，不经过普通 workspace 文件工具。`_model_action` 必须将 context 和 tool/pause 一样直接返回，不能把它转成 plan/review 的兜底回复；`_run_agent` 执行它并占用现有步骤预算。这保证权限不依赖提示词，也避免无上限地读取材料。
+
+## 3. 长期记忆
+
+目录为 `agents/<角色>/memory/mem_<哈希>.md`。每份文档包含 JSON 格式的元数据代码块和可读正文；文件扩展名是 Markdown。
+
+```python
+save_memory(agent_id, title=..., task=..., outcome=..., next_time=...,
+            evidence=[...], event_id=..., room_id=..., task_id=...,
+            tags=(...), topic=None)
+search_memories(agent_id, query, limit=3)
+read_memory(agent_id, memory_id, version=None)
+restore_memory(agent_id, memory_id, version, event_id="restore:...")
+memory_changes(agent_id)
+```
+
+行为：
+
+- ID 由 agent 与主题生成；模型不能传路径，也不能通过引用指定其他角色。
+- 中英文关键词匹配。中文采用双字片段；标题、任务、标签匹配权重高于策略与证据，时间用于辅助排序。
+- 不相关经验不强行填满目录；空 query 才返回最近候选。它是轻量关键词检索，不是语义向量检索。
+- 同一 agent 的相同 event_id 重复提交不写入。相同规范化任务或相同显式 topic 新事件会增加版本。
+- 相似但措辞不同的任务可以互相检索；若希望合并为一条经验，需要宿主提供一致 topic。没有启用自动语义去重，以免错误合并不同任务。
+- 所有版本和事件 ID 在同一文件中原子替换。线程锁防止同一应用进程并发覆盖；当前不支持多个独立进程同时写同一份记忆。
+- 最新版本作为有效正文。恢复旧版本会新增一版，旧的错误版本仍能审计。
+- 检索跳过损坏文档并记录日志；不会用新记录覆盖已经损坏的同 ID 文档。直接读取损坏正文会失败，调度接入会返回材料不可用。
+- 目录、文件及 agent home 检查解析后的位置，拒绝越界链接。普通文件工具仍无法写 memory。
+
+兼容入口 `add_lesson`、`recent`、`format_lessons` 保留，但新任务不要再用角色简介充当经验。旧 `lessons.jsonl` 使用 `migrate_legacy(agent_id)` 显式迁移：可重复运行、跳过坏行、保留原文件作为备份；迁移前旧 JSONL 不参与新的检索。索引无独立文件，每次从当前文档生成。
+
+## 4. 经验更新
+
+`src/evolution.py` 提供供 D 调用的结构化入口：
+
+```python
+from src.evolution import TaskTrace, update_memory
+
+trace = TaskTrace(
+    room_id="room_group", task_id="实际任务ID",
+    goal="处理 CSV 缺失值", status="failed",
+    evidence=("run_python: ValueError missing values",),
+    topic="csv-input-validation", tags=("CSV", "缺失值"),
+)
+change = update_memory("agent:coder", trace)
+```
+
+TaskTrace 是宿主接口，不直接暴露给模型。D 负责保证任务状态、参与者和证据真实，并提供适当的角色执行轨迹。B 检查房间成员、终态和非空证据。
+
+允许状态：`done`、`failed`、`stopped`、`replied`。pending/running/blocked 等状态拒绝写成经验。`replied` 明确表示回复已记录，未独立验证任务完成。
+
+默认按实际证据生成规则摘要：超时、缺失输入、失败复核、执行/测试复用等；没有足够证据时使用保守策略，不声称已经找出根因。可传入 `next_time`，或提供 `summarizer(trace) -> str` 接入 D 的统一模型；总结器失败会记录日志并保留事实兜底。默认不额外调用模型、不增加 API 费用。
+
+默认事件 ID 为 room/task/status；任务失败后重试成功能生成新版本，同一终态重复回调不会重复写入。显式 event_id 可支持 D 的运行/重试编号。
+
+## 5. 当前演示中的自动接入
+
+- 私聊最终回复：记录当前角色自己的输出与工具结果，状态为 replied。
+- 私聊等待澄清或授权：不写完成经验；恢复后仍归属原始请求。
+- 群任务：只有评审通过且人明确批准交付才记录 done；只写实际发言参与者。
+- 评审失败后即使人批准交付，也不会写成成功经验。
+- 评审必须是布尔值 `true`；字符串、数字或普通文本不能推断为通过。授权采用完整词匹配。
+- 各角色保留自己的轨迹；群聊公开的评审结论同时作为验收证据，帮助下次改进。
+- 模型调用异常会记录失败，包括在首次输出之前发生的异常；普通失败回调只对已有参与者写经验。
+- 总结、记忆写入或进度视图落盘失败会记日志，不改写原任务结果。若需要评测严格记录写入失败次数，D 应使用返回值及日志统计。
+
+## 6. 进度与生命周期
+
+`render_progress(agent_id, room_id, task_id=None, full=False)` 实时查询 A 的 Task；B 不维护另一套任务调度状态。`sync_progress(room_id)` 在当前调度器每轮结束时保存：
+
+- `data/rooms/<room_id>/progress.md`：本房间完整任务视图。
+- `data/rooms/<room_id>/progress_archive/<任务哈希>.md`：终态任务快照。
+- `agents/<角色>/workspace/progress/<room_id>.md`：个人任务视图。
+
+个人进度按房间分文件，避免固定 `workspace/progress.md` 被两个房间覆盖。运行时提示词始终读实时 Task，因此新会话清空 Tasks 后不会继承旧进度文件；旧归档可保留审计。A/D 必须在任务状态变化后调用 sync_progress，特别是未经过当前 handle_turn 的其他入口。上述运行数据均在现有忽略规则范围内。
+
+## 7. D 分支合并清单
+
+`d-orchestrator-dispatch` 修改了同一个 orchestrator.py，合并时应逐项接入，不能整文件覆盖：
+
+1. 保留 build 返回格式；将 tool/context 返回放 observations，传入当前 task_id。
+2. 保留 context 动作的解析与只读路由，不加入 C 的普通文件工具，也不接受模型传入 agent_id/room_id。
+3. 在真正终结任务时调用 update_memory，提供实际 ToolResult、评审和状态；在暂停时不调用。
+4. 将旧的 `add_lesson(... next_time=profile.summary)` 替换为结构化总结；成功、失败、中止均接入。
+5. 进度由 TaskDispatcher/Session 决定，B 只渲染；每次更新后同步进度视图。
+6. 使用 memory_changes 导出变化；按开启/关闭记忆的同类任务比较完成率和总耗时，所有额外总结耗时也计入。
+
+验证范围为主分支的模拟模型测试。D 分支合并后的联调、真实模型完成率与耗时需另行评测。

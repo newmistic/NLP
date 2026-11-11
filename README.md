@@ -97,7 +97,7 @@ pytest
 | Reviewer   | `agents/reviewer/profile.md`   | 验证结果，不通过则退回修改 |
 
 
-群聊里丢一个任务后，按固定顺序推进：Planner 拆成给 Researcher 和 Coder 的两段并写下委派，Researcher 查资料，Coder 在自己的目录里实现，Reviewer 验证。每一步说什么、调用哪个工具，由模型当场决定。不通过会退回 Coder 改一次。最后停下来问是否交付。人回复 `yes` 后，经验写进 `agents/<名字>/memory/lessons.jsonl`，下次提示词会带上最近三条。
+群聊里丢一个任务后，按固定顺序推进：Planner 拆成给 Researcher 和 Coder 的两段并写下委派，Researcher 查资料，Coder 在自己的目录里实现，Reviewer 验证。每一步说什么、调用哪个工具，由模型当场决定。不通过会退回 Coder 改一次。最后停下来问是否交付。评审通过且人明确批准后才记为成功；评审未通过时不写成成功经验。各参与者的经验写进自己的 `agents/<名字>/memory/mem_*.md`，下次提示词只展示相关经验标题和引用，需要正文时再读取。私聊回复也会记录，但不等同于已验证完成任务。
 
 单聊只和那一个智能体说话。信息不够时可以暂停提问。`delete_file` 和 `git push` 会先请求许可。一个房间同时只有一个暂停；已经暂停时再次暂停，原来的问题保持不变。暂停时只接受人的回答和一条状态消息。
 
@@ -192,6 +192,8 @@ pytest
 `reason` 只有 `clarify` 和 `permission`。人回答后，`resume_room` 返回这条 `answer`、原来的 `task_id` 和 `pending_action`。
 
 ## 调用接口
+
+B 模块的上下文预算、记忆检索、按需披露、经验版本更新和与 D 的接入方法见 [记忆与进化说明](docs/memory-evolution.md)。`build(agent_id, room_id, instruction)` 原有调用方式保留；新增 `observations` 参数用于可裁剪的工具/材料返回，避免它们挤掉当前任务。
 
 都在 `src/session/api.py`。写失败时抛出 `RoomNotFound`、`NotMember`、`RoomPaused`、`InvalidRoom`。
 
