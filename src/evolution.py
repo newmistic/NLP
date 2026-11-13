@@ -12,6 +12,7 @@ from typing import Callable
 from src.memory import save_memory
 from src.progress import require_member
 from src.session.api import get_room, list_messages, list_tasks
+from src.session import store
 
 log = logging.getLogger(__name__)
 TERMINAL = {"done", "failed", "stopped", "replied"}
@@ -127,3 +128,50 @@ def record_failure(agent_id: str, room_id: str, error: str) -> dict | None:
         return None
     trace = TaskTrace(room_id, request.id, request.content, "failed", (error,))
     return update_memory(agent_id, trace, event_id=f"episode:{room_id}:{request.id}:failed")
+
+
+def record_tool_result(room_id: str, task_id: str, agent_id: str, name: str, output: str) -> None:
+    """Persist full tool output separately from the short chat preview."""
+    require_member(agent_id, room_id)
+    task = next((t for t in list_tasks(room_id) if t.id == task_id), None)
+    if task is None or task.assignee != agent_id:
+        raise ValueError("Tool output does not belong to the assigned task")
+    with store.room_lock(room_id):
+        store.append_jsonl(store.room_dir(room_id) / "tool_trace.jsonl",
+                           {"task_id": task_id, "agent_id": agent_id, "tool": name, "output": output})
+
+
+def record_plan(room_id: str, parent_id: str) -> list[dict]:
+    """Summarize only the terminal plan and its actual participants."""
+    from src.task_dispatcher import TaskDispatcher
+
+    group = TaskDispatcher.load(room_id, parent_id).snapshot()
+    status = {"done": "done", "failed": "failed", "blocked": "stopped"}.get(group.parent.status)
+    if status is None:
+        return []
+    if group.parent.status == "blocked" and group.parent.result != "Delivery declined by the human":
+        return []
+    tasks = (group.parent, *group.children)
+    task_ids = {t.id for t in tasks}
+    messages = [m for m in list_messages(room_id) if m.task_id in task_ids]
+    with store.room_lock(room_id):
+        events = store.read_jsonl(store.room_dir(room_id) / "tool_trace.jsonl")
+    review = f"Review [{group.review.status}]: {group.review.result or 'not completed'}"
+    changes = []
+    for task in tasks:
+        own = [m for m in messages if m.task_id == task.id and m.sender.id == task.assignee
+               and m.kind in {"chat", "task", "tool_result"}]
+        outputs = [e for e in events if e.get("task_id") == task.id and e.get("agent_id") == task.assignee]
+        if not own and not outputs and task.status not in {"done", "failed"}:
+            continue
+        evidence = [f"Plan [{group.parent.status}]: {group.parent.result}",
+                    f"Stage [{task.status}]: {task.result or 'not completed'}", review]
+        evidence += [f"{m.kind} {m.id}: {m.content}" for m in own]
+        evidence += [f"{e['tool']}: {e['output']}" for e in outputs]
+        trace = TaskTrace(room_id, task.id, task.goal, status, tuple(evidence))
+        try:
+            changes.append(update_memory(task.assignee, trace,
+                           event_id=f"plan:{room_id}:{parent_id}:{task.id}:{status}"))
+        except (OSError, ValueError, KeyError):
+            log.exception("Could not record plan experience for %s", task.assignee)
+    return changes

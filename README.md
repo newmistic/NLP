@@ -66,6 +66,8 @@ streamlit run src/ui/app.py
 
 四个单聊和群聊的记录互不相通。
 
+群任务通过 TaskDispatcher 保存父任务与三个子任务的状态。人工澄清或工具授权后继续原阶段，沿用任务 ID；终结时按角色写入经验。完整的 B/D 联调测试见 `tests/test_memory_dispatch.py`，真实模型的受控记忆读取验证可运行 `python -m scripts.verify_memory`，配置与结果说明见 [记忆接口文档](docs/memory-evolution.md)。
+
 最小的群聊可以这样试：
 
 1. 点 Group 里的 All agents。

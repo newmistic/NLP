@@ -129,7 +129,7 @@ def test_group_demo_delegates_and_asks_to_deliver(isolated: None):
     handle_turn("room_group")
     assert get_room("room_group").status == "done"
     assert "Delivery confirmed" in format_lessons("agent:coder")
-    prompt = build("agent:coder", "room_group", "查方案和实现", window=0)
+    prompt = build("agent:coder", "room_group", "写成 main.py", window=0)
     # Only titles/references are disclosed until the agent asks for a body.
     assert "Delivery confirmed" not in str(prompt)
     assert "memory:mem_" in prompt[1]["content"]
