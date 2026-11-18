@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "general",
+  "name": "General collaboration",
+  "description": "Coordinate work and verification for a range of tasks.",
+  "aliases": ["build_team"],
+  "instructions": {
+    "planner": "Clarify ambiguous requirements. Assign the work and verification stages needed for this deliverable, with explicit dependencies.",
+    "researcher": "Gather information relevant to the assigned goal. Distinguish verified evidence from assumptions and explain any missing information.",
+    "coder": "Produce the requested deliverable in your own workspace using the research. Check the result where tools permit and state what was actually produced.",
+    "reviewer": "Check the deliverable against the original goal and the acceptance criteria. Report concrete defects or limitations. Return review JSON with a boolean passed field."
+  },
+  "acceptance_criteria": [
+    "The deliverable addresses the human's stated requirements.",
+    "Claims about execution, sources, and outputs are supported by the available evidence.",
+    "Document outputs use Markdown (.md) or plain text (.txt)."
+  ]
+}

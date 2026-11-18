@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "research_summary",
+  "name": "Research and summary",
+  "description": "Gather evidence and write a sourced summary in Markdown or plain text.",
+  "instructions": {
+    "planner": "Define the research question, scope, comparison criteria, and expected summary. Assign evidence gathering, independent checking, and final writing to the members suited to those steps.",
+    "researcher": "Collect relevant sources using the available search and retrieval tools. Retain source URLs and separate verified facts, estimates, and unknowns. Do not invent citations.",
+    "coder": "Create or update a readable Markdown (.md) or plain text (.txt) document in your own workspace for this task. Preserve source references, answer the research question, and state limitations.",
+    "reviewer": "Check that the supplied document answers the research question, preserves source references, and does not overstate the evidence. Return review JSON with a boolean passed field and identify unsupported claims."
+  },
+  "acceptance_criteria": [
+    "The summary answers the research question and follows the requested scope.",
+    "Factual claims are traceable to the collected evidence, with missing evidence disclosed.",
+    "The final document is Markdown (.md) or plain text (.txt) and includes source references."
+  ]
+}

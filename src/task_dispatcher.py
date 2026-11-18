@@ -1,27 +1,28 @@
-"""Task creation and dispatch for the Planner/Researcher/Coder/Reviewer team.
-
-This is a D-owned component. It reuses src.models and src.session.api.
-The caller supplies the agent execution callback; this module does not call an LLM.
-
-Typical use inside an orchestrator:
-    dispatcher = TaskDispatcher(room_id)
-    dispatcher.create(planner_action)
-    task = dispatcher.run_next(execute_agent)
-    # Continue while tasks finish; use the existing human pause/resume flow.
-    # After explicit human approval, call finish_after_approval(True).
-"""
+"""Schedule the stages of a group plan using its declared dependencies."""
 
 from __future__ import annotations
 
+import json
+import re
+import threading
+import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from graphlib import CycleError, TopologicalSorter
+from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
-from src.models import InvalidRoom, RoomPaused, Task
+from src.models import CONTENT_LIMIT, InvalidRoom, Room, RoomPaused, Task
+from src.qa_feedback import QA_STRATEGIES, plan_qa_timing
 
 
 PLANNER = "agent:planner"
 WORKERS = ("agent:researcher", "agent:coder", "agent:reviewer")
+_STAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_GRAPH_TASK_ID = re.compile(r"task_[0-9a-f]{32}\Z")
+_locks_guard = threading.Lock()
+_room_locks: dict[str, threading.RLock] = {}
 
 
 class DispatchError(InvalidRoom):
@@ -29,191 +30,313 @@ class DispatchError(InvalidRoom):
 
 
 @dataclass(frozen=True)
+class Stage:
+    id: str
+    assignee: str
+    goal: str
+    depends_on: tuple[str, ...]
+    kind: str
+    revises: str | None = None
+    reuse_delivery: bool = False
+
+
+@dataclass(frozen=True)
 class TaskGroup:
     parent: Task
-    research: Task
-    code: Task
-    review: Task
+    children: tuple[Task, ...]
+    stages: tuple[Stage, ...]
+    legacy: bool
+    qa_eligible: bool = False
+    qa_precheck_stage_id: str | None = None
+
+    def stages_by_task(self) -> dict[str, Stage]:
+        return {task.id: stage for task, stage in zip(self.children, self.stages)}
 
     @property
-    def children(self) -> tuple[Task, Task, Task]:
-        return self.research, self.code, self.review
+    def research(self) -> Task:
+        """Original research slot for callers using the legacy plan schema."""
+        if not self.legacy:
+            raise DispatchError("This plan has no fixed research stage")
+        return self.children[0]
+
+    @property
+    def code(self) -> Task:
+        """Original code slot for callers using the legacy plan schema."""
+        if not self.legacy:
+            raise DispatchError("This plan has no fixed code stage")
+        return self.children[1]
+
+    @property
+    def review(self) -> Task:
+        """Return a review for the existing terminal experience writer."""
+        reviewed = [task for task, stage in zip(self.children, self.stages) if stage.kind == "review"]
+        for status in ("failed", "done"):
+            for task in reversed(reviewed):
+                if task.status == status:
+                    return task
+        return reviewed[-1]
+
+
+def _require_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise DispatchError(f"{label} must be non-empty text")
+    return value.strip()
+
+
+def _require_goal(value: Any, label: str) -> str:
+    goal = _require_text(value, label)
+    if len(goal) > CONTENT_LIMIT:
+        raise DispatchError(f"{label} exceeds {CONTENT_LIMIT} characters")
+    return goal
+
+
+def coordinator_for(room: Room, requested: str | None = None) -> str:
+    agents = [member.id for member in room.members if member.kind == "agent"]
+    if not agents:
+        raise DispatchError("The group has no agents")
+    if requested is None:
+        return PLANNER if PLANNER in agents else agents[0]
+    if requested not in agents:
+        raise DispatchError("The coordinator must be an agent in this group")
+    return requested
+
+
+def _legacy_stages(research: str, code: str, review: str) -> tuple[Stage, ...]:
+    return (
+        Stage("research", WORKERS[0], research, (), "work"),
+        Stage("code", WORKERS[1], code, ("research",), "work"),
+        Stage("review", WORKERS[2], review, ("research", "code"), "review", revises="code"),
+    )
+
+
+def _parse_stages(raw: Any, room: Room) -> tuple[Stage, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise DispatchError("A plan needs a non-empty stages list")
+    agents = {member.id for member in room.members if member.kind == "agent"}
+    stages = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise DispatchError("Each stage must be an object")
+        stage_id = item.get("id")
+        if not isinstance(stage_id, str) or not _STAGE_ID.fullmatch(stage_id):
+            raise DispatchError("Stage id must be a short identifier")
+        if stage_id in stages:
+            raise DispatchError(f"Duplicate stage id: {stage_id}")
+        assignee = item.get("assignee")
+        if not isinstance(assignee, str) or assignee not in agents:
+            raise DispatchError(f"Stage {stage_id} must be assigned to an agent in this group")
+        goal = _require_goal(item.get("goal"), f"Stage {stage_id} goal")
+        depends_on = item.get("depends_on")
+        if (not isinstance(depends_on, list)
+                or any(not isinstance(key, str) for key in depends_on)
+                or len(depends_on) != len(set(depends_on))):
+            raise DispatchError(f"Stage {stage_id} needs a depends_on list without duplicate ids")
+        kind = item.get("kind")
+        if kind not in ("work", "review"):
+            raise DispatchError(f"Stage {stage_id} kind must be work or review")
+        revises = item.get("revises")
+        if revises is not None and (kind != "review" or not isinstance(revises, str)):
+            raise DispatchError(f"Only a review can name one revision target: {stage_id}")
+        reuse_delivery = item.get("reuse_delivery", False)
+        if type(reuse_delivery) is not bool:
+            raise DispatchError(f"Stage {stage_id} reuse_delivery must be a boolean")
+        stages[stage_id] = Stage(stage_id, assignee, goal, tuple(depends_on), kind, revises, reuse_delivery)
+
+    dependencies = {key: stage.depends_on for key, stage in stages.items()}
+    for key, sources in dependencies.items():
+        for source in sources:
+            if source not in stages:
+                raise DispatchError(f"Stage {key} depends on unknown stage {source}")
+    try:
+        tuple(TopologicalSorter(dependencies).static_order())
+    except CycleError as exc:
+        raise DispatchError("Stage dependencies contain a cycle") from exc
+    if not any(stage.kind == "review" for stage in stages.values()):
+        raise DispatchError("Include a review stage to verify the requested result")
+    for stage in stages.values():
+        if stage.revises is None:
+            continue
+        if (stage.revises not in stages
+                or stages[stage.revises].kind != "work"
+                or stage.id not in _descendants(stage.revises, tuple(stages.values()))):
+            raise DispatchError(f"Review {stage.id} can revise only a work stage it depends on")
+    return tuple(stages.values())
+
+
+def _descendants(stage_id: str, stages: tuple[Stage, ...]) -> set[str]:
+    children = {stage.id: [] for stage in stages}
+    for stage in stages:
+        for dependency in stage.depends_on:
+            children[dependency].append(stage.id)
+    reachable = set()
+    remaining = list(children[stage_id])
+    while remaining:
+        child = remaining.pop()
+        if child not in reachable:
+            reachable.add(child)
+            remaining.extend(children[child])
+    return reachable
 
 
 class TaskDispatcher:
-    """Persist and dispatch one group plan through the shared session API.
-
-    The parent represents the overall goal. It stays running while the three
-    worker tasks execute and while human delivery approval is pending.
-    """
+    """Create a plan and dispatch one ready stage at a time for its room."""
 
     def __init__(self, room_id: str, *, backend: Any = None) -> None:
         if backend is None:
-            from src.session import api
+            from src.session import api as backend
 
-            backend = api
         self.room_id = room_id
         self.api = backend
         self._parent_id: str | None = None
+        with _locks_guard:
+            self._lock = _room_locks.setdefault(room_id, threading.RLock())
 
     @classmethod
-    def load(
-        cls, room_id: str, parent_id: str, *, backend: Any = None
-    ) -> TaskDispatcher:
-        """Reopen an existing task group without creating or delegating again."""
+    def load(cls, room_id: str, parent_id: str, *, backend: Any = None) -> TaskDispatcher:
+        """Reopen a plan without creating or delegating again."""
         dispatcher = cls(room_id, backend=backend)
         dispatcher._parent_id = parent_id
         dispatcher.snapshot()
         return dispatcher
 
-    def create(self, plan: Mapping[str, Any]) -> TaskGroup:
-        """Create four Task records and publish the three worker delegations.
+    def create(
+        self, plan: Mapping[str, Any], *, coordinator_id: str | None = None, qa_strategy: str | None = None,
+    ) -> TaskGroup:
+        with self._lock:
+            if self._parent_id is not None:
+                raise DispatchError("This dispatcher is already bound to a plan")
+            room = self._writable_room()
+            if not isinstance(plan, Mapping) or plan.get("type", "plan") != "plan":
+                raise DispatchError("Expected a plan action")
+            summary = _require_goal(plan.get("summary"), "Planner field 'summary'")
+            coordinator = coordinator_for(room, coordinator_id)
+            legacy = "stages" not in plan
+            if qa_strategy is not None and qa_strategy not in QA_STRATEGIES:
+                raise DispatchError("QA timing must be early or standard")
+            qa_eligible, qa_precheck_id = False, None
+            if legacy:
+                if coordinator != PLANNER or any(room.member_by_id(agent) is None for agent in WORKERS):
+                    raise DispatchError("The legacy plan requires Planner, Researcher, Coder, and Reviewer")
+                research = _require_text(plan.get("research"), "Planner field 'research'")
+                code = _require_text(plan.get("code"), "Planner field 'code'")
+                review = _require_text(
+                    plan.get("review", f"Verify the implementation against: {code}"),
+                    "Planner field 'review'",
+                )
+                stages = _legacy_stages(research, code, review)
+            else:
+                stages = _parse_stages(plan["stages"], room)
+                if qa_strategy is not None:
+                    stages, qa_eligible, qa_precheck_id = plan_qa_timing(stages, qa_strategy)
 
-        Accept the existing Planner format: summary, research, code, and an
-        optional review instruction. Extra streaming metadata is ignored.
-        """
-        if self._parent_id is not None:
-            raise DispatchError("This dispatcher is already bound to a plan")
-        room = self._writable_room()
-        if not isinstance(plan, Mapping):
-            raise DispatchError("The Planner result must be a mapping")
-        if plan.get("type", "plan") != "plan":
-            raise DispatchError("Expected a Planner plan action")
-        goals = {}
-        for field in ("summary", "research", "code"):
-            value = plan.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise DispatchError(f"Planner field {field!r} must be non-empty text")
-            goals[field] = value.strip()
-        review = plan.get("review", f"Verify the implementation against: {goals['code']}")
-        if not isinstance(review, str) or not review.strip():
-            raise DispatchError("Planner field 'review' must be non-empty text")
-
-        parent = self.api.upsert_task(
-            self._new_task(goals["summary"], PLANNER, None, "running")
-        )
-        self._parent_id = parent.id
-        children = []
-        for agent_id, goal in zip(
-            WORKERS, (goals["research"], goals["code"], review.strip())
-        ):
-            children.append(
-                self.api.upsert_task(self._new_task(goal, agent_id, parent.id, "pending"))
-            )
-        planner = room.member_by_id(PLANNER)
-        for task in children:
-            member = room.member_by_id(task.assignee)
-            self.api.post_message(
-                self.room_id,
-                planner,
-                "delegation",
-                f"{member.name}: {task.goal}",
-                task_id=task.id,
-            )
-        return TaskGroup(parent, *children)
+            parent = self._new_task(summary, coordinator, coordinator, None, "running", legacy)
+            if not legacy:
+                children = tuple(self._new_task(stage.goal, stage.assignee, coordinator, parent.id, "pending", False)
+                                 for stage in stages)
+                self._store_graph(parent, children, stages, qa_eligible=qa_eligible, qa_precheck_id=qa_precheck_id)
+            parent = self.api.upsert_task(parent)
+            self._parent_id = parent.id
+            if legacy:
+                children = tuple(self._new_task(stage.goal, stage.assignee, coordinator, parent.id, "pending", True)
+                                 for stage in stages)
+            children = tuple(self.api.upsert_task(task) for task in children)
+            sender = room.member_by_id(coordinator)
+            for task in children:
+                member = room.member_by_id(task.assignee)
+                self.api.post_message(
+                    self.room_id, sender, "delegation", f"{member.name}: {task.goal}", task_id=task.id,
+                )
+            return TaskGroup(parent, children, stages, legacy, qa_eligible, qa_precheck_id)
 
     def snapshot(self) -> TaskGroup:
-        """Read this plan's current Task records, scoped to its parent id."""
-        self.api.get_room(self.room_id)
-        if not self._parent_id:
-            raise DispatchError("Create or load a plan before dispatching")
-        tasks = self.api.list_tasks(self.room_id)
-        parents = [
-            task for task in tasks
-            if task.id == self._parent_id and task.room_id == self.room_id
-        ]
-        if len(parents) != 1:
-            raise DispatchError("The parent task does not exist in this room")
-        parent = parents[0]
-        if parent.parent_id is not None or parent.assignee != PLANNER:
-            raise DispatchError("The parent must be a Planner-owned root task")
-        children = [
-            task for task in tasks
-            if task.parent_id == parent.id and task.room_id == self.room_id
-        ]
-        if len(children) != 3:
-            raise DispatchError("A group plan must contain exactly three worker tasks")
-        ordered = []
-        for agent_id in WORKERS:
-            matches = [task for task in children if task.assignee == agent_id]
-            if len(matches) != 1:
-                raise DispatchError(f"Expected exactly one task for {agent_id}")
-            ordered.append(matches[0])
-        return TaskGroup(parent, *ordered)
+        """Read fresh Session task states and join them with the plan definition."""
+        with self._lock:
+            if not self._parent_id:
+                raise DispatchError("Create or load a plan before dispatching")
+            room = self.api.get_room(self.room_id)
+            tasks = self.api.list_tasks(self.room_id)
+            root = next((task for task in tasks if task.id == self._parent_id), None)
+            if root is None or root.parent_id is not None or root.room_id != self.room_id:
+                raise DispatchError("The parent task does not exist in this room")
+            if not isinstance(root.assignee, str):
+                raise DispatchError("The parent task must belong to an agent in this group")
+            coordinator_for(room, root.assignee)
+            children = {task.id: task for task in tasks
+                        if task.parent_id == root.id and task.room_id == self.room_id}
+            if _GRAPH_TASK_ID.fullmatch(root.id):
+                return self._load_graph(root, children, room)
+            if any(room.member_by_id(agent) is None for agent in WORKERS):
+                raise DispatchError("A legacy worker is no longer in this group")
+            return self._legacy_group(root, children)
+
+    def _legacy_group(self, parent: Task, children: Mapping[str, Task]) -> TaskGroup:
+        by_agent = {task.assignee: task for task in children.values()}
+        if parent.assignee != PLANNER or len(children) != 3 or set(by_agent) != set(WORKERS):
+            raise DispatchError("The legacy plan does not contain its expected roles")
+        ordered = tuple(by_agent[agent_id] for agent_id in WORKERS)
+        return TaskGroup(parent, ordered, _legacy_stages(*(task.goal for task in ordered)), True)
 
     def next_task(self) -> Task | None:
-        """Return a pending task only after all previous worker tasks are done."""
+        """Return the first ready stage in plan order, preserving serial execution."""
         self._writable_room()
         group = self.snapshot()
-        if group.parent.status != "running":
+        if group.parent.status != "running" or any(task.status in ("running", "blocked") for task in group.children):
             return None
-        for task in group.children:
-            if task.status == "done":
-                continue
-            return task if task.status == "pending" else None
-        return None
+        done = {stage.id for task, stage in zip(group.children, group.stages) if task.status == "done"}
+        return next((task for task, stage in zip(group.children, group.stages)
+                     if task.status == "pending" and all(key in done for key in stage.depends_on)), None)
 
     def start_next(self) -> Task | None:
-        """Mark only the next eligible worker task running."""
-        task = self.next_task()
-        if task is None:
+        with self._lock:
+            task = self.next_task()
+            if task is not None:
+                task.status = "running"
+                return self.api.upsert_task(task)
             return None
-        task.status = "running"
-        return self.api.upsert_task(task)
+
+    def stage_for(self, task_id: str) -> Stage:
+        group = self.snapshot()
+        return group.stages[self._index(group, task_id)]
 
     def inputs_for(self, task_id: str) -> tuple[Task, ...]:
-        """Supply real upstream results to Coder and Reviewer."""
+        """Return completed prerequisite tasks in the declared dependency order."""
         group = self.snapshot()
-        index = self._index(group, task_id)
-        upstream = group.children[:index]
+        stage = group.stages[self._index(group, task_id)]
+        by_stage = {entry.id: task for task, entry in zip(group.children, group.stages)}
+        upstream = tuple(by_stage[key] for key in stage.depends_on)
         if any(task.status != "done" for task in upstream):
             raise DispatchError("Upstream tasks have not finished")
         return upstream
 
     def complete(self, task_id: str, result: str) -> Task:
-        """Record a completed stage after its caller validates the agent result."""
-        self._writable_room()
-        group = self.snapshot()
-        task = group.children[self._index(group, task_id)]
-        if task.status != "running" or group.parent.status != "running":
-            raise DispatchError("Only a running task in an active plan can complete")
-        self._require_text(result, "Task result")
-        task.status = "done"
-        task.result = result
-        return self.api.upsert_task(task)
+        with self._lock:
+            self._writable_room()
+            _, task = self._running_task(task_id)
+            task.result = _require_text(result, "Task result")
+            task.status = "done"
+            return self.api.upsert_task(task)
 
     def fail(self, task_id: str, reason: str) -> Task:
-        """Fail an executing task and block its remaining dependent tasks."""
-        self._writable_room()
-        group = self.snapshot()
-        index = self._index(group, task_id)
-        task = group.children[index]
-        if task.status != "running" or group.parent.status != "running":
-            raise DispatchError("Only a running task in an active plan can fail")
-        self._require_text(reason, "Failure reason")
-        task.status = "failed"
-        task.result = reason
-        failed = self.api.upsert_task(task)
-        for downstream in group.children[index + 1:]:
-            if downstream.status == "pending":
-                downstream.status = "blocked"
-                downstream.result = f"Dependency {task.id} failed: {reason}"
-                self.api.upsert_task(downstream)
-        group.parent.status = "failed"
-        group.parent.result = f"{task.assignee} failed: {reason}"
-        self.api.upsert_task(group.parent)
-        return failed
+        with self._lock:
+            self._writable_room()
+            group, task = self._running_task(task_id)
+            reason = _require_text(reason, "Failure reason")
+            stage_id = group.stages_by_task()[task_id].id
+            affected = _descendants(stage_id, group.stages)
+            task.status, task.result = "failed", reason
+            failed = self.api.upsert_task(task)
+            for other, stage in zip(group.children, group.stages):
+                if other.status == "pending":
+                    other.status = "blocked"
+                    other.result = (f"Dependency {task.id} failed: {reason}" if stage.id in affected
+                                    else "Plan terminated before this stage began")
+                    self.api.upsert_task(other)
+            group.parent.status = "failed"
+            group.parent.result = f"{task.assignee} failed: {reason}"
+            self.api.upsert_task(group.parent)
+            return failed
 
-    def run_next(
-        self, execute: Callable[[Task, tuple[Task, ...]], str]
-    ) -> Task | None:
-        """Execute one eligible stage through the orchestrator's agent adapter.
-
-        execute receives the assigned Task and completed upstream Task records.
-        It must reject an unsuccessful review rather than return it as success.
-        RoomPaused keeps this task blocked for explicit resumption. Other
-        exceptions become task failure and prevent dependent stages from running.
-        """
+    def run_next(self, execute: Callable[[Task, tuple[Task, ...]], str]) -> Task | None:
         task = self.start_next()
         if task is None:
             return None
@@ -225,110 +348,186 @@ class TaskDispatcher:
         except Exception as exc:
             return self.fail(task.id, f"{type(exc).__name__}: {exc}")
 
+    def fail_goal(self, reason: str) -> Task:
+        """Record a failed plan-level acceptance check after its stages finish."""
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            self._require_delivery_ready(group)
+            group.parent.result = _require_text(reason, "Failure reason")
+            group.parent.status = "failed"
+            return self.api.upsert_task(group.parent)
+
     def block(self, task_id: str, reason: str) -> Task:
-        """Suspend the current worker, including after pause_room was called."""
-        group = self.snapshot()
-        task = group.children[self._index(group, task_id)]
-        if task.status != "running" or group.parent.status != "running":
-            raise DispatchError("Only a running task in an active plan can block")
-        self._require_text(reason, "Blocking reason")
-        task.status = "blocked"
-        task.result = reason
-        return self.api.upsert_task(task)
+        with self._lock:
+            _, task = self._running_task(task_id)
+            task.result = _require_text(reason, "Blocking reason")
+            task.status = "blocked"
+            return self.api.upsert_task(task)
 
     def resume_task(self, task_id: str) -> Task:
-        """Requeue a human-blocked task after session.resume_room has succeeded."""
-        self._writable_room()
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            task = group.children[self._index(group, task_id)]
+            if task.status != "blocked" or group.parent.status != "running":
+                raise DispatchError("Only a blocked task in an active plan can resume")
+            self.inputs_for(task_id)
+            task.status, task.result = "pending", None
+            return self.api.upsert_task(task)
+
+    def revision_target(self, review_task_id: str) -> Task | None:
         group = self.snapshot()
-        task = group.children[self._index(group, task_id)]
-        if task.status != "blocked" or group.parent.status != "running":
-            raise DispatchError("Only a blocked task in an active plan can resume")
-        self.inputs_for(task_id)
-        task.status = "pending"
-        task.result = None
-        return self.api.upsert_task(task)
+        stage = group.stages[self._index(group, review_task_id)]
+        return next((task for task, candidate in zip(group.children, group.stages)
+                     if candidate.id == stage.revises), None)
 
     def request_revision(self, task_id: str, reason: str) -> TaskGroup:
-        """Requeue Coder and Reviewer without repeating completed research.
-
-        The orchestrator owns the retry limit. The review message retains the
-        rejected attempt; the same task ids are reused for the revision.
-        """
-        self._writable_room()
-        group = self.snapshot()
-        if task_id != group.review.id or group.review.status != "running":
-            raise DispatchError("Only the running Reviewer can request a revision")
-        if group.parent.status != "running" or any(
-            task.status != "done" for task in (group.research, group.code)
-        ):
-            raise DispatchError("Revision requires completed research and code")
-        self._require_text(reason, "Revision reason")
-        group.code.status = "pending"
-        group.code.result = None
-        group.review.status = "pending"
-        group.review.result = reason
-        self.api.upsert_task(group.code)
-        self.api.upsert_task(group.review)
-        return self.snapshot()
+        """Reopen the named work stage and invalidate completed dependent results."""
+        with self._lock:
+            self._writable_room()
+            group, task = self._running_task(task_id)
+            stages = group.stages_by_task()
+            target = self.revision_target(task_id)
+            if target is None or target.status != "done":
+                raise DispatchError("The running review has no completed work stage to revise")
+            reason = _require_text(reason, "Revision reason")
+            target_id = stages[target.id].id
+            affected = _descendants(target_id, group.stages) | {target_id}
+            for other in group.children:
+                if stages[other.id].id in affected and other.status != "pending":
+                    other.status = "pending"
+                    other.result = reason if other.id == task.id else None
+                    self.api.upsert_task(other)
+            return self.snapshot()
 
     def decline_delivery(self) -> Task:
-        """Record the human's decision to stop a completed, undelivered plan."""
-        self._writable_room()
-        group = self.snapshot()
-        if group.parent.status == "failed":
-            return group.parent
-        if group.parent.status != "running" or any(
-            task.status != "done" for task in group.children
-        ):
-            raise DispatchError("Delivery can only be declined after all stages finish")
-        group.parent.status = "blocked"
-        group.parent.result = "Delivery declined by the human"
-        return self.api.upsert_task(group.parent)
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            if group.parent.status == "failed":
+                return group.parent
+            self._require_delivery_ready(group)
+            group.parent.status = "blocked"
+            group.parent.result = "Delivery declined by the human"
+            return self.api.upsert_task(group.parent)
+
+    def abandon(self) -> None:
+        """Close an interrupted plan superseded by a different request."""
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            if group.parent.status != "running":
+                return
+            reason = "Superseded by a new human request"
+            for task in group.children:
+                if task.status in ("pending", "running", "blocked"):
+                    task.status, task.result = "blocked", reason
+                    self.api.upsert_task(task)
+            group.parent.status, group.parent.result = "blocked", reason
+            self.api.upsert_task(group.parent)
 
     def finish_after_approval(self, approved: bool) -> Task:
-        """Close this parent only after successful stages and explicit approval."""
-        self._writable_room()
-        if approved is not True:
-            raise DispatchError("Delivery requires explicit boolean approval")
-        group = self.snapshot()
-        if group.parent.status != "running":
-            raise DispatchError("The plan is not running")
-        if any(task.status != "done" for task in group.children):
-            raise DispatchError("All three worker tasks must be done before delivery")
-        group.parent.status = "done"
-        group.parent.result = "All stages completed; delivery approved"
-        return self.api.upsert_task(group.parent)
+        with self._lock:
+            self._writable_room()
+            if approved is not True:
+                raise DispatchError("Delivery requires explicit boolean approval")
+            group = self.snapshot()
+            self._require_delivery_ready(group)
+            group.parent.status = "done"
+            group.parent.result = "All stages completed; delivery approved"
+            return self.api.upsert_task(group.parent)
 
-    def _writable_room(self) -> Any:
+    @staticmethod
+    def _require_delivery_ready(group: TaskGroup) -> None:
+        if group.parent.status != "running" or any(task.status != "done" for task in group.children):
+            raise DispatchError("All stages in an active plan must finish before delivery")
+
+    def _writable_room(self) -> Room:
         room = self.api.get_room(self.room_id)
         if room.kind != "group":
             raise DispatchError("Group task dispatch requires a group room")
         if room.pause is not None or room.status == "paused":
-            question = room.pause.question if room.pause is not None else "Room is paused"
-            raise RoomPaused(question)
+            raise RoomPaused(room.pause.question if room.pause is not None else "Room is paused")
         if room.status != "active":
             raise DispatchError("The room must be active")
-        for agent_id in (PLANNER, *WORKERS):
-            if room.member_by_id(agent_id) is None:
-                raise DispatchError(f"Missing group member: {agent_id}")
         return room
 
     def _new_task(
-        self, goal: str, assignee: str, parent_id: str | None, status: str
+        self, goal: str, assignee: str, coordinator: str, parent_id: str | None,
+        status: str, legacy: bool,
     ) -> Task:
         return Task(
-            id="",
-            room_id=self.room_id,
-            parent_id=parent_id,
-            title=goal[:80],
-            goal=goal,
-            assignee=assignee,
-            status=status,
-            created_by=PLANNER,
-            result=None,
-            created_at="",
-            updated_at="",
+            id="" if legacy else f"task_{uuid.uuid4().hex}",
+            room_id=self.room_id, parent_id=parent_id, title=goal[:80], goal=goal,
+            assignee=assignee, status=status, created_by=coordinator, result=None,
+            created_at="", updated_at="",
         )
+
+    def _graph_path(self, parent_id: str) -> Path:
+        # Session metadata is ignored via the existing data/rooms rule. Hash room
+        # identity so the sidecar path cannot be influenced by a room display name.
+        key = sha256(f"{self.room_id}\0{parent_id}".encode("utf-8")).hexdigest()
+        try:
+            root = self.api.store.data_root()
+        except AttributeError as exc:
+            raise DispatchError("This session backend cannot persist a stage plan") from exc
+        return Path(root) / "_dispatch" / f"{key}.json"
+
+    def _store_graph(
+        self, parent: Task, children: tuple[Task, ...], stages: tuple[Stage, ...], *,
+        qa_eligible: bool, qa_precheck_id: str | None,
+    ) -> None:
+        path = self._graph_path(parent.id)
+        payload = {
+            "version": 1, "room_id": self.room_id, "parent_id": parent.id, "coordinator_id": parent.assignee,
+            "stages": [{**asdict(stage), "task_id": task.id} for task, stage in zip(children, stages)],
+        }
+        if qa_eligible:
+            payload.update(qa_eligible=True, qa_precheck_stage_id=qa_precheck_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _load_graph(self, parent: Task, children: Mapping[str, Task], room: Room) -> TaskGroup:
+        path = self._graph_path(parent.id)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise DispatchError("Could not read the stored stage plan") from exc
+        if (not isinstance(data, dict) or data.get("version") != 1
+                or data.get("room_id") != self.room_id or data.get("parent_id") != parent.id
+                or data.get("coordinator_id") != parent.assignee):
+            raise DispatchError("The stored stage plan does not match this parent and room")
+        raw = data.get("stages")
+        stages = _parse_stages(raw, room)
+        task_ids = [entry.get("task_id") for entry in raw]
+        if (any(not isinstance(task_id, str) for task_id in task_ids)
+                or len(set(task_ids)) != len(task_ids) or set(task_ids) != set(children)):
+            raise DispatchError("The stored stage plan does not match its task records")
+        ordered = tuple(children[task_id] for task_id in task_ids)
+        if any(task.assignee != stage.assignee or task.goal != stage.goal
+               for task, stage in zip(ordered, stages)):
+            raise DispatchError("A stored task no longer matches its planned stage")
+        qa_eligible = data.get("qa_eligible", False)
+        qa_precheck_id = data.get("qa_precheck_stage_id")
+        if type(qa_eligible) is not bool or (
+            qa_precheck_id is not None
+            and (not qa_eligible or not any(stage.id == qa_precheck_id and stage.kind == "work" for stage in stages))
+        ):
+            raise DispatchError("The saved QA timing does not match the plan")
+        return TaskGroup(parent, ordered, stages, False, qa_eligible, qa_precheck_id)
+
+    def _running_task(self, task_id: str) -> tuple[TaskGroup, Task]:
+        group = self.snapshot()
+        task = group.children[self._index(group, task_id)]
+        if group.parent.status != "running" or task.status != "running":
+            raise DispatchError("Only a running task in an active plan can change state")
+        return group, task
 
     @staticmethod
     def _index(group: TaskGroup, task_id: str) -> int:
@@ -336,8 +535,3 @@ class TaskDispatcher:
             if task.id == task_id:
                 return index
         raise DispatchError("The task is not a worker task in this plan")
-
-    @staticmethod
-    def _require_text(value: str, label: str) -> None:
-        if not isinstance(value, str) or not value.strip():
-            raise DispatchError(f"{label} must be non-empty text")

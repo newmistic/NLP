@@ -93,7 +93,7 @@ class OfflineRuntime:
         import src
         self.parent_patch = patch.object(src, "session", modules["src.session"], create=True)
         self.parent_patch.start()
-        api_path = Path(__file__).with_name("d_session_api_snapshot.py")
+        api_path = Path(__file__).resolve().parents[2] / "src" / "session" / "api.py"
         self.api = modules["src.session.api"]
         exec(compile(api_path.read_bytes(), str(api_path), "exec"), self.api.__dict__)
         # Use deterministic ids in tests; leave production id generation intact.
@@ -125,7 +125,8 @@ class OfflineRuntime:
         self.responses[aid].extend(actions)
 
     def iter_content(self, messages, stop=None):
-        aid, instruction = messages[0]["content"], messages[-1]["content"]
+        aid = messages[0]["content"].splitlines()[0]
+        instruction = messages[-1]["content"]
         statuses = {task.assignee: task.status for task in self.api.list_tasks("room_group")}
         self.calls.append((aid, instruction, statuses))
         if not self.responses[aid]:

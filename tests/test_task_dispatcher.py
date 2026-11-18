@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 
 from src.models import AGENTS, Member, Room, RoomPaused, TASK_STATUSES
+from src.session.api import PROJECT
 from src.task_dispatcher import DispatchError, TaskDispatcher
 
 
@@ -25,7 +26,7 @@ class FakeSession:
         self.room = Room(
             id="room_group", kind="group", title="Group", scene="build_team",
             members=[Member("human:test", "human", "Test"),
-                     *(Member.from_dict(agent) for agent in AGENTS)],
+                     *(Member.from_dict(agent) for agent in AGENTS if agent["id"] in PROJECT)],
             status="active", pause=None, created_at="", updated_at="",
         )
         self.tasks = {}

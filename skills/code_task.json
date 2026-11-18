@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "code_task",
+  "name": "Code implementation",
+  "description": "Deliver new or updated source files for an implementation, a fix, or tests.",
+  "instructions": {
+    "planner": "Identify required inputs, outputs, behavior, and test cases. Assign implementation and verification, with research or release work when the request needs it.",
+    "researcher": "Find the relevant API usage, constraints, and a practical implementation approach. Include examples or boundary cases that help implementation.",
+    "coder": "Create or change the required source files in your own workspace for this task. Use the allowed execution and testing tools to check behavior where possible. Report file paths and actual test results, and disclose checks that could not be run.",
+    "reviewer": "Inspect the supplied source and reported checks against the required inputs, outputs, and edge cases. Do not infer that tests passed without evidence. Return review JSON with boolean passed and concrete reasons."
+  },
+  "acceptance_criteria": [
+    "The required source files are created or changed for this task, contain non-blank data, and implement the requested behavior.",
+    "Inputs, outputs, and relevant edge cases match the task requirements.",
+    "Execution and test claims cite the recorded tool results."
+  ]
+}

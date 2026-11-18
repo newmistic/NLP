@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "fund_proposal",
+  "name": "Fund research and proposals",
+  "description": "Use for a written investment analysis, risk review, or simulated portfolio proposal.",
+  "aliases": ["fund"],
+  "coordinator": "fund_manager",
+  "artifact_kind": "text",
+  "instructions": {
+    "fund_manager": "Clarify the decision, audience, objectives, and constraints. Combine evidence and risk review into a reasoned analysis of the options and trade-offs.",
+    "research": "Provide dated, traceable evidence for the market or investment question. Distinguish observed facts from assumptions and discuss uncertainties.",
+    "risk": "Assess the options against the stated constraints. Identify material risks, potential mitigations, and limitations of the evidence.",
+    "marketing": "Prepare an accessible Markdown or plain-text explanation that reflects the audience and communicates the evidence, assumptions, risks, and limits."
+  },
+  "acceptance_criteria": [
+    "Respect the requested scope, inputs, and constraints. Make any material assumptions explicit.",
+    "Support conclusions with traceable evidence and explain the material risks and uncertainty.",
+    "For a simulated allocation, explain the rationale and check that amounts and weights agree.",
+    "Deliver a clear Markdown or plain-text document for the intended audience."
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "newsroom_reporting",
+  "name": "Newsroom reporting and fact-checking",
+  "description": "Gather and check evidence, then prepare a publishable Markdown or text report.",
+  "aliases": ["newsroom"],
+  "coordinator": "chief_editor",
+  "artifact_kind": "text",
+  "instructions": {
+    "chief_editor": "Clarify the angle and intended readers. Coordinate reporting, independent fact-checking, and editing. Preserve sources and findings for follow-up work.",
+    "reporter": "Gather dated, traceable sources. List the claims they support, what you inspected, and what remains unknown.",
+    "fact_checker": "Assess the key claims against the cited evidence and flag discrepancies, missing support and uncertainty. State any limits on independent retrieval. Give the Editor a correction list with source references.",
+    "editor": "Use checked material to prepare the requested Markdown or plain-text piece. Preserve links, attribution, uncertainty, and the appropriate style and channel for the audience."
+  },
+  "acceptance_criteria": [
+    "Address the requested story or claim, scope, audience, and publication channel.",
+    "When verifying a claim, state its scope, supporting and conflicting evidence, and any uncertainty that affects the conclusion.",
+    "Main claims are attributable to traceable sources. Fact-checking and unresolved evidence are documented.",
+    "The final publication draft is a Markdown or plain-text file."
+  ]
+}

@@ -1,29 +1,20 @@
-# 任务调度模块
+# D 提交说明
 
-`src/task_dispatcher.py` 负责创建、分派和维护任务，`src/orchestrator.py` 负责调用智能体并推进协作流程。
+基于小组 `main`（`6003c13`），已兼容 B 的资料缓存和暂停恢复。
 
-## 功能
+| 代码 | 作用 |
+| --- | --- |
+| `src/orchestrator.py`、`src/task_dispatcher.py` | 按组员和依赖派发阶段，处理澄清、授权、续接、返工和交付 |
+| `src/qa_feedback.py` | 按房间、请求人和 Skill 保存对 QA 时机的偏好 |
+| `src/stage_handoffs.py` | 在各自工作区交接上游产物及上一轮已批准的快照 |
+| `src/scenario_skills.py`、`skills/`、`src/slide_validation.py` | 加载可选规则，检查实际产物及 HTML 幻灯片 |
+| `src/evaluation.py` | 记录任务状态、完成率、耗时和工具证据 |
+| `scripts/run_midtest.py` | 运行老师提供的案例，按题导出对话和交付物 |
 
-- 根据 Planner 的计划创建父任务和 Researcher、Coder、Reviewer 子任务。
-- 按依赖顺序执行，并将上游结果传给后续智能体。
-- 在人工澄清或工具授权后，继续原任务和执行阶段。
-- 审核未通过时允许 Coder 返工一次，再交由 Reviewer 审核。
-- 根据执行、审核和交付结果更新任务状态；失败任务保留失败状态。
+运行 `python -m streamlit run src/ui/app.py`。场景群普通消息按角色回复，用 `/plan <任务>` 启动调度。同组后续任务也用 `/plan` 提交。Skills 与评测用法见 [Skills](README_SKILLS.md) 和 [Evaluation](README_EVALUATION.md)。
 
-## 测试
+明确了实现阶段与独立 QA 的代码任务结束后，可发 `/feedback qa early` 或 `/feedback qa standard`。有多数偏好时，同组、同请求人、同 Skill 的适用任务会采用这个选择。单次比较可用 `/plan --qa=early <任务>` 或 `/plan --qa=standard <任务>`。前置 QA 先给开发验收清单，随后仍有最终审核。
 
-在项目根目录运行：
+用 `python -m pytest -q` 跑回归测试。用脚本模型在 Chromium 可验证反馈对下一轮派发顺序的影响。实际质量提升仍需真实模型对照实验。
 
-```bash
-python -m unittest discover -s tests -p "test_*dispatch*.py" -v
-```
-
-测试覆盖任务分派和主流程，使用模拟模型、工具及存储接口。
-
-记忆与上下文已接入，详见 [接口说明](docs/memory-evolution.md)。检查点保留工具及材料返回，恢复时继续原 task_id；父任务终结时按角色保存经验，普通暂停不保存完成经验。
-
-使用真实存储、上下文和记忆模块验证联调：
-
-```bash
-python -m pytest -q tests/test_memory_dispatch.py
-```
+真实模型待联调，当前环境缺少 HKGAI/DeepSeek 密钥。新版 12 个课程角色的工具权限为空，文件、检索和运行依赖团队配置。

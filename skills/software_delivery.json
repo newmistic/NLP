@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "id": "software_delivery",
+  "name": "Software delivery",
+  "description": "Use for implementing, changing, verifying, or releasing runnable software.",
+  "aliases": ["software"],
+  "coordinator": "lead",
+  "artifact_kind": "software_code",
+  "instructions": {
+    "lead": "Clarify requirements and acceptance cases. Coordinate implementation, independent verification, and delivery as needed. Use earlier approved work and inputs when the request builds on them.",
+    "dev": "Implement the requested behavior using the agreed interfaces, inputs, and constraints. Cover relevant error cases and preserve existing behavior outside the requested changes.",
+    "qa": "Verify the actual deliverable against the request using authorized methods. Exercise relevant success and failure cases and report the observed evidence and limitations.",
+    "release": "Summarize the verified release and provide accurate deliverable paths and usage instructions. State any incomplete checks."
+  },
+  "acceptance_criteria": [
+    "Deliver runnable implementation files that address the requested behavior and explain how to use them.",
+    "When extending a prior delivery, use the relevant approved code and data and preserve their required behavior.",
+    "Record actual verification, limitations, and the outputs approved for delivery."
+  ]
+}
