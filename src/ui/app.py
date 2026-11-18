@@ -14,7 +14,6 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st
 
-from src.agents import load_profile
 from src.models import InvalidRoom, Member, NotMember, RoomNotFound, RoomPaused
 from src.orchestrator import request_stop, running, set_live, start_job
 from src.session.api import (
@@ -461,9 +460,8 @@ show_history = _param("panel") == "history"
 
 if room.kind == "private":
     agent_id = next(member.id for member in room.members if member.kind == "agent")
-    profile = load_profile(agent_id)
     short_name = next(name for _section, items in NAV for room_id, name, *_rest in items if room_id == room.id)
-    title = profile.name
+    title = short_name
     subtitle = BLURB[agent_id]
     prompt = f"Message {short_name}"
 else:
@@ -496,7 +494,7 @@ st.markdown(
     (
         '<div class="chat-head">'
         f'{_mark(room.id, "chat-avatar", 36)}'
-        "<div>"
+        '<div class="chat-id">'
         f'<div class="chat-title">{html.escape(title)}</div>'
         f'<div class="chat-sub">{html.escape(subtitle)}</div>'
         "</div>"
