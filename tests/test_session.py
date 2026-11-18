@@ -16,6 +16,7 @@ from src.models import (
     ToolResult,
 )
 from src.session.api import (
+    DEFAULT_ROOMS,
     create_room,
     ensure_default_rooms,
     get_room,
@@ -69,7 +70,8 @@ def test_fixtures_match_models():
 
 def test_five_rooms_are_isolated(rooms_root: Path):
     rooms = ensure_default_rooms(human())
-    assert [room.id for room in rooms] == ROOM_IDS
+    assert [room.id for room in rooms] == [item[0] for item in DEFAULT_ROOMS]
+    assert set(ROOM_IDS) <= {room.id for room in rooms}
     post_message("room_private_planner", human(), "chat", "只在 planner")
     assert list_messages("room_private_researcher") == []
     assert list_messages("room_private_coder") == []
@@ -193,7 +195,7 @@ def test_rename_keeps_history(rooms_root: Path):
     room = get_room("room_private_coder")
     assert room.members[0].name == "小研"
     assert list_messages("room_private_coder")[0].content == "记住这句"
-    assert len(list(rooms_root.iterdir())) == 5
+    assert len(list(rooms_root.iterdir())) == len(DEFAULT_ROOMS)
 
 
 def test_truncates_long_content_and_rejects_outsiders(rooms_root: Path):

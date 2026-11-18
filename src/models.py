@@ -32,6 +32,18 @@ AGENTS = (
     {"id": "agent:researcher", "kind": "agent", "name": "Researcher"},
     {"id": "agent:coder", "kind": "agent", "name": "Coder"},
     {"id": "agent:reviewer", "kind": "agent", "name": "Reviewer"},
+    {"id": "agent:lead", "kind": "agent", "name": "Technical Lead"},
+    {"id": "agent:dev", "kind": "agent", "name": "Software Developer"},
+    {"id": "agent:qa", "kind": "agent", "name": "Test Engineer"},
+    {"id": "agent:release", "kind": "agent", "name": "Release Manager"},
+    {"id": "agent:chief_editor", "kind": "agent", "name": "Editor-in-Chief"},
+    {"id": "agent:reporter", "kind": "agent", "name": "Reporter"},
+    {"id": "agent:fact_checker", "kind": "agent", "name": "Fact-Checker"},
+    {"id": "agent:editor", "kind": "agent", "name": "Editor"},
+    {"id": "agent:fund_manager", "kind": "agent", "name": "Fund Manager"},
+    {"id": "agent:research", "kind": "agent", "name": "Investment Research Analyst"},
+    {"id": "agent:risk", "kind": "agent", "name": "Risk Manager"},
+    {"id": "agent:marketing", "kind": "agent", "name": "Marketing Specialist"},
 )
 AGENT_IDS = {agent["id"] for agent in AGENTS}
 

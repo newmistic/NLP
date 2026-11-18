@@ -1,4 +1,4 @@
-"""四个单聊和一个全员群聊。模型调用在调度里，不在页面里。"""
+"""按场景列出单聊和群聊。一个群只包含该场景的智能体。"""
 
 from __future__ import annotations
 
@@ -14,10 +14,13 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st
 
-from src.agents import FOLDERS, load_profile
 from src.models import InvalidRoom, Member, NotMember, RoomNotFound, RoomPaused
 from src.orchestrator import request_stop, running, set_live, start_job
 from src.session.api import (
+    FUND,
+    NEWSROOM,
+    PROJECT,
+    SOFTWARE,
     ensure_default_rooms,
     get_room,
     list_messages,
@@ -38,41 +41,121 @@ if not os.environ.get("PYTEST_CURRENT_TEST"):
 
 NAV = (
     (
-        "Direct",
+        "Software",
+        (
+            ("room_private_lead", "Technical Lead", "agent:lead", "#1f6f5b", "L"),
+            ("room_private_dev", "Software Developer", "agent:dev", "#2f6f8f", "D"),
+            ("room_private_qa", "Test Engineer", "agent:qa", "#8a6232", "Q"),
+            ("room_private_release", "Release Manager", "agent:release", "#6d5a78", "R"),
+            ("room_group_software", "Software team", None, "#1f6f5b", "S"),
+        ),
+    ),
+    (
+        "Newsroom",
+        (
+            ("room_private_chief_editor", "Editor-in-Chief", "agent:chief_editor", "#1f4e79", "C"),
+            ("room_private_reporter", "Reporter", "agent:reporter", "#3d5a80", "J"),
+            ("room_private_fact_checker", "Fact-Checker", "agent:fact_checker", "#9a5b32", "F"),
+            ("room_private_editor", "Editor", "agent:editor", "#5c6b7a", "E"),
+            ("room_group_newsroom", "Newsroom", None, "#1f4e79", "N"),
+        ),
+    ),
+    (
+        "Fund",
+        (
+            ("room_private_fund_manager", "Fund Manager", "agent:fund_manager", "#6b3f55", "M"),
+            ("room_private_research", "Research Analyst", "agent:research", "#3d6b58", "A"),
+            ("room_private_risk", "Risk Manager", "agent:risk", "#8a6232", "K"),
+            ("room_private_marketing", "Marketing", "agent:marketing", "#3d5a80", "P"),
+            ("room_group_fund", "Fund team", None, "#6b3f55", "U"),
+        ),
+    ),
+    (
+        "Project",
         (
             ("room_private_planner", "Planner", "agent:planner", "#3d6b58", "P"),
             ("room_private_researcher", "Researcher", "agent:researcher", "#3d5a80", "R"),
             ("room_private_coder", "Coder", "agent:coder", "#9a5b32", "C"),
             ("room_private_reviewer", "Reviewer", "agent:reviewer", "#6d5a78", "V"),
+            ("room_group", "All agents", None, "#3d5a80", "G"),
         ),
-    ),
-    (
-        "Group",
-        (("room_group", "All agents", None, "#3d5a80", "G"),),
     ),
 )
 
 HEAD_COLOR = {
-    "room_private_planner": "#3d6b58",
-    "room_private_researcher": "#3d5a80",
-    "room_private_coder": "#9a5b32",
-    "room_private_reviewer": "#6d5a78",
-    "room_group": "#3d5a80",
+    room_id: color
+    for _section, items in NAV
+    for room_id, _name, _agent, color, _mark in items
 }
 
-HEAD_MARK = {
-    "room_private_planner": "P",
-    "room_private_researcher": "R",
-    "room_private_coder": "C",
-    "room_private_reviewer": "V",
-    "room_group": "G",
+
+def _seed_for(room_id: str) -> str:
+    for _section, items in NAV:
+        for rid, _name, agent_id, _color, _mark in items:
+            if rid == room_id:
+                if agent_id:
+                    return agent_id.split(":", 1)[1]
+                return room_id.removeprefix("room_")
+    return room_id
+
+
+TEAMS = {
+    "room_group_software": SOFTWARE,
+    "room_group_newsroom": NEWSROOM,
+    "room_group_fund": FUND,
+    "room_group": PROJECT,
 }
+
+
+def _face(seed: str, size: int) -> str:
+    """DiceBear Gaze, CC0. The same seed always draws the same face.
+
+    tags=animation turns on the blink, the wandering eyes, and the hop.
+    An img would freeze that CSS, so the SVG is embedded as an object.
+    """
+    safe = html.escape(seed, quote=True)
+    src = f"https://api.dicebear.com/10.x/gaze/svg?seed={safe}&tags=animation"
+    return (
+        f'<object type="image/svg+xml" data="{src}" width="{size}" height="{size}" '
+        f'tabindex="-1" aria-hidden="true">'
+        f'<img src="{src}" alt="" width="{size}" height="{size}" draggable="false">'
+        f"</object>"
+    )
+
+
+def _gaze(seed: str, klass: str, size: int) -> str:
+    return f'<span class="{klass}">{_face(seed, size)}</span>'
+
+
+def _mark(room_id: str, klass: str, size: int) -> str:
+    members = TEAMS.get(room_id)
+    if not members:
+        return _gaze(_seed_for(room_id), klass, size)
+    cell = max(size // 2, 1)
+    faces = "".join(
+        f'<span class="team-face">{_face(agent_id.split(":", 1)[1], cell)}</span>'
+        for agent_id in members
+    )
+    return f'<span class="{klass} team">{faces}</span>'
+
 
 BLURB = {
     "agent:planner": "Understand the request and split the task",
     "agent:researcher": "Look up sources and propose an approach",
     "agent:coder": "Implement the feature",
     "agent:reviewer": "Check the result and send it back if it fails",
+    "agent:lead": "Shape the approach and coordinate delivery",
+    "agent:dev": "Turn the requirements into working software",
+    "agent:qa": "Check quality from the user's point of view",
+    "agent:release": "Ship a runnable version and the release notes",
+    "agent:chief_editor": "Choose the story and hold the overall quality",
+    "agent:reporter": "Find leads and gather the facts",
+    "agent:fact_checker": "Check claims, sources, and conflicting evidence",
+    "agent:editor": "Make the article accurate and clear",
+    "agent:fund_manager": "Set the portfolio direction and explain trade-offs",
+    "agent:research": "Research markets, industries, and securities",
+    "agent:risk": "Assess whether the proposal fits the client's risk",
+    "agent:marketing": "Explain the proposal in words the client understands",
 }
 
 
@@ -189,7 +272,38 @@ def _install_nav() -> None:
             event.stopPropagation();
             window.__go(link.getAttribute("href"));
           }, true);
+          document.addEventListener("toggle", (event) => {
+            const node = event.target;
+            if (!node || !node.classList || !node.classList.contains("nav-group")) return;
+            let open = {};
+            try {
+              open = JSON.parse(sessionStorage.getItem("nav-groups") || "{}");
+            } catch (error) {
+              open = {};
+            }
+            open[node.dataset.section] = node.open;
+            sessionStorage.setItem("nav-groups", JSON.stringify(open));
+          }, true);
         }
+        function applyNavGroups() {
+          let saved = null;
+          try {
+            const raw = sessionStorage.getItem("nav-groups");
+            saved = raw ? JSON.parse(raw) : null;
+          } catch (error) {
+            saved = null;
+          }
+          document.querySelectorAll("details.nav-group").forEach((node) => {
+            const key = node.dataset.section;
+            if (saved && Object.prototype.hasOwnProperty.call(saved, key)) {
+              node.open = !!saved[key];
+            }
+            if (node.querySelector(".chat-row.active")) node.open = true;
+          });
+        }
+        applyNavGroups();
+        setTimeout(applyNavGroups, 0);
+        setTimeout(applyNavGroups, 80);
         </script>
         """,
         unsafe_allow_javascript=True,
@@ -273,22 +387,34 @@ def _sidebar(selected: str) -> None:
         )
     ]
     for section, items in NAV:
-        rows.append(f'<div class="nav-label">{section}</div>')
-        for room_id, name, agent_id, color, mark in items:
-            fallback = BLURB[agent_id] if agent_id else "All four agents work together"
+        room_ids = [item[0] for item in items]
+        opened = " open" if selected in room_ids else ""
+        rows.append(
+            f'<details class="nav-group" data-section="{html.escape(section.lower())}"{opened}>'
+            f'<summary class="nav-label">{html.escape(section)}</summary>'
+            '<div class="nav-items">'
+        )
+        for room_id, name, agent_id, _color, _letter in items:
+            if agent_id:
+                fallback = BLURB[agent_id]
+            elif room_id == "room_group":
+                fallback = "Planner, Researcher, Coder, Reviewer"
+            else:
+                fallback = "Only this scenario's four agents"
             klass = "chat-row active" if room_id == selected else "chat-row"
             href = f"?room={room_id}" if room_id == selected else f"?room={room_id}&enter=1"
             rows.append(
                 (
                     f'<a class="{klass}" href="{href}" target="_self">'
-                    f'<span class="avatar" style="background:{color}">{mark}</span>'
+                    f'{_mark(room_id, "avatar", 40)}'
                     '<span class="copy">'
                     f'<span class="name">{html.escape(name)}</span>'
                     f'<span class="preview">{html.escape(_preview(room_id, fallback))}</span>'
                     "</span></a>"
                 )
             )
-    rows.append('<div class="me"><div class="me-avatar">M</div><div class="me-name">Me</div></div>')
+        rows.append("</div></details>")
+    rows.append(f'<div class="me">{_gaze("me", "me-avatar", 40)}<div class="me-name">Me</div></div>')
     rows.append("</div>")
     st.sidebar.markdown("".join(rows), unsafe_allow_html=True)
 
@@ -334,15 +460,14 @@ show_history = _param("panel") == "history"
 
 if room.kind == "private":
     agent_id = next(member.id for member in room.members if member.kind == "agent")
-    profile = load_profile(agent_id)
     short_name = next(name for _section, items in NAV for room_id, name, *_rest in items if room_id == room.id)
-    title = profile.name
+    title = short_name
     subtitle = BLURB[agent_id]
     prompt = f"Message {short_name}"
 else:
-    title = "All agents"
-    subtitle = " · ".join(load_profile(agent_id).name for agent_id in FOLDERS)
-    prompt = "Assign a task to the group"
+    title = next(name for _section, items in NAV for room_id, name, *_rest in items if room_id == room.id)
+    subtitle = " · ".join(member.name for member in room.members if member.kind == "agent")
+    prompt = "Assign a task to this group"
 
 if room.pause is not None:
     if "Deliver" in room.pause.question:
@@ -368,8 +493,8 @@ history_icon = (
 st.markdown(
     (
         '<div class="chat-head">'
-        f'<div class="chat-avatar" style="background:{HEAD_COLOR[room.id]}">{HEAD_MARK[room.id]}</div>'
-        "<div>"
+        f'{_mark(room.id, "chat-avatar", 36)}'
+        '<div class="chat-id">'
         f'<div class="chat-title">{html.escape(title)}</div>'
         f'<div class="chat-sub">{html.escape(subtitle)}</div>'
         "</div>"

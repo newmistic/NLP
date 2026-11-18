@@ -222,7 +222,29 @@ def _run_private(room_id: str, continuation: dict[str, Any] | None = None) -> No
         _record_reply(room_id)
 
 
+def _run_roster(room_id: str) -> None:
+    """场景群没有项目组的 Planner。按房间里的成员顺序，每人只说自己的角色。"""
+    room = get_room(room_id)
+    for member in room.members:
+        if member.kind != "agent":
+            continue
+        action = _run_agent(
+            room_id,
+            member.id,
+            "Reply to the latest human message. Stay in your role. Do not speak for the other roles.",
+            max_steps=4,
+        )
+        if action is None:
+            return
+        if not _keep_or_emit(room_id, member, "chat", _as_text(action), action):
+            return
+
+
 def _run_group(room_id: str, continuation: dict[str, Any] | None = None) -> None:
+    room = get_room(room_id)
+    if room.member_by_id("agent:planner") is None:
+        _run_roster(room_id)
+        return
     state = _load_group(room_id)
     if state:
         _drive_group(room_id, state, continuation)
