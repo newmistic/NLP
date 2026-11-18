@@ -15,6 +15,15 @@ NLP 期末项目。人下达任务后，几个分工不同的智能体可以私�
 
 消息、任务、暂停和页面的说明见 [会话说明](docs/session.md)。
 
+## 分工
+
+| 人 | 模块 | 负责 |
+| --- | --- | --- |
+| A | Session + Communication | 单聊、群聊、消息、暂停恢复和页面 |
+| B | Context + Memory + Evolution | 上下文、长短期记忆、经验总结和更新 |
+| C | Tools + Sandbox | 搜索、文件、代码执行、Git 和权限隔离 |
+| D | Orchestrator + Skills + Evaluation | 调度、任务拆解、场景配置和性能评测 |
+
 ## 目录
 
 ```
