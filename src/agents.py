@@ -1,4 +1,4 @@
-"""四个智能体的身份。正文在 agents/<名字>/profile.md。"""
+"""每个智能体一份身份。正文在 agents/<名字>/profile.md。群聊另选其中几个人，不默认把所有人放进同一个群。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,18 @@ FOLDERS = {
     "agent:researcher": "researcher",
     "agent:coder": "coder",
     "agent:reviewer": "reviewer",
+    "agent:lead": "lead",
+    "agent:dev": "dev",
+    "agent:qa": "qa",
+    "agent:release": "release",
+    "agent:chief_editor": "chief_editor",
+    "agent:reporter": "reporter",
+    "agent:fact_checker": "fact_checker",
+    "agent:editor": "editor",
+    "agent:fund_manager": "fund_manager",
+    "agent:research": "research",
+    "agent:risk": "risk",
+    "agent:marketing": "marketing",
 }
 
 

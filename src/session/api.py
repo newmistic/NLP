@@ -30,17 +30,32 @@ from src.session import store
 DEFAULT_HUMAN_ID = "human:yan"
 SCENE = "build_team"
 
+SOFTWARE = ("agent:lead", "agent:dev", "agent:qa", "agent:release")
+NEWSROOM = ("agent:chief_editor", "agent:reporter", "agent:fact_checker", "agent:editor")
+FUND = ("agent:fund_manager", "agent:research", "agent:risk", "agent:marketing")
+PROJECT = ("agent:planner", "agent:researcher", "agent:coder", "agent:reviewer")
+
 DEFAULT_ROOMS = (
-    ("room_private_planner", "private", "单聊 Planner", ("agent:planner",)),
-    ("room_private_researcher", "private", "单聊 Researcher", ("agent:researcher",)),
-    ("room_private_coder", "private", "单聊 Coder", ("agent:coder",)),
-    ("room_private_reviewer", "private", "单聊 Reviewer", ("agent:reviewer",)),
-    (
-        "room_group",
-        "group",
-        "全员群聊",
-        ("agent:planner", "agent:researcher", "agent:coder", "agent:reviewer"),
-    ),
+    ("room_private_lead", "private", "Technical Lead", ("agent:lead",), "software"),
+    ("room_private_dev", "private", "Software Developer", ("agent:dev",), "software"),
+    ("room_private_qa", "private", "Test Engineer", ("agent:qa",), "software"),
+    ("room_private_release", "private", "Release Manager", ("agent:release",), "software"),
+    ("room_group_software", "group", "Software team", SOFTWARE, "software"),
+    ("room_private_chief_editor", "private", "Editor-in-Chief", ("agent:chief_editor",), "newsroom"),
+    ("room_private_reporter", "private", "Reporter", ("agent:reporter",), "newsroom"),
+    ("room_private_fact_checker", "private", "Fact-Checker", ("agent:fact_checker",), "newsroom"),
+    ("room_private_editor", "private", "Editor", ("agent:editor",), "newsroom"),
+    ("room_group_newsroom", "group", "Newsroom", NEWSROOM, "newsroom"),
+    ("room_private_fund_manager", "private", "Fund Manager", ("agent:fund_manager",), "fund"),
+    ("room_private_research", "private", "Investment Research Analyst", ("agent:research",), "fund"),
+    ("room_private_risk", "private", "Risk Manager", ("agent:risk",), "fund"),
+    ("room_private_marketing", "private", "Marketing Specialist", ("agent:marketing",), "fund"),
+    ("room_group_fund", "group", "Fund team", FUND, "fund"),
+    ("room_private_planner", "private", "单聊 Planner", ("agent:planner",), "build_team"),
+    ("room_private_researcher", "private", "单聊 Researcher", ("agent:researcher",), "build_team"),
+    ("room_private_coder", "private", "单聊 Coder", ("agent:coder",), "build_team"),
+    ("room_private_reviewer", "private", "单聊 Reviewer", ("agent:reviewer",), "build_team"),
+    ("room_group", "group", "全员群聊", PROJECT, "build_team"),
 )
 
 STATUS_SENDER = Member(id="system:status", kind="agent", name="status")
@@ -78,8 +93,10 @@ def _validate_members(kind: str, members: list[Member]) -> None:
             raise InvalidRoom("A direct room needs one person and one agent")
         return
     agent_ids = {member.id for member in agents}
-    if len(humans) != 1 or agent_ids != AGENT_IDS or len(agents) != len(AGENT_IDS):
-        raise InvalidRoom("A group room needs one person and all four agents")
+    if len(humans) != 1 or len(agents) < 2 or len(agent_ids) != len(agents):
+        raise InvalidRoom("A group room needs one person and at least two different agents")
+    if any(member.id not in AGENT_IDS for member in agents):
+        raise InvalidRoom("Unknown agent in this group")
 
 
 def _require_member(room: Room, sender: Member) -> Member:
@@ -125,7 +142,7 @@ def ensure_default_rooms(human: Member) -> list[Room]:
     if human.kind != "human" or not human.id:
         raise InvalidRoom("A person is required to create the default rooms")
     rooms: list[Room] = []
-    for room_id, kind, title, agent_ids in DEFAULT_ROOMS:
+    for room_id, kind, title, agent_ids, scene in DEFAULT_ROOMS:
         members = [human, *(_agent(agent_id) for agent_id in agent_ids)]
         with store.room_lock(room_id):
             existing = store.load_room(room_id)
@@ -135,7 +152,7 @@ def ensure_default_rooms(human: Member) -> list[Room]:
                     id=room_id,
                     kind=kind,
                     title=title,
-                    scene=SCENE,
+                    scene=scene,
                     members=members,
                     status="active",
                     pause=None,
