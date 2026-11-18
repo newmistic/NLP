@@ -238,7 +238,8 @@ class TaskDispatcherTests(unittest.TestCase):
                 api = FakeSession()
                 api.room.kind = kind
                 if remove:
-                    api.room.members.pop()
+                    api.room.members = [member for member in api.room.members
+                                        if member.id != "agent:reviewer"]
                 dispatcher = TaskDispatcher("room_group", backend=api)
                 with self.assertRaises(DispatchError):
                     dispatcher.create(PLAN)
