@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "html_slides",
+  "name": "Browser slide deck",
+  "description": "Use when the user requests a presentation as navigable HTML slides.",
+  "aliases": ["fund_html_slides"],
+  "artifact_kind": "html_slides",
+  "acceptance_criteria": [
+    "Deliver a self-contained UTF-8 .html deck. Mark each slide with data-slide and supply visible navigation buttons marked data-slide-prev and data-slide-next.",
+    "Start on the first slide and show one slide at a time as the viewer navigates in either direction.",
+    "Address the requested topic, intended audience, and scope. Include traceable sources and qualifications wherever the content calls for them."
+  ]
+}

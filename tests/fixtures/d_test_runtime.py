@@ -33,11 +33,13 @@ class OfflineRuntime:
         self.calls = []
         self.tool_calls = []
         self.lessons = []
+        self.experiences = []
         self.counter = 0
 
     def __enter__(self):
         names = ("src.session", "src.session.store", "src.session.api", "src.agents",
-                 "src.context", "src.llm", "src.memory", "src.tools")
+                 "src.context", "src.llm", "src.memory", "src.tools",
+                 "src.evolution", "src.progress", "src.sandbox", "src.materials")
         modules = {name: types.ModuleType(name) for name in names}
         modules["src.session"].__path__ = []
         modules["src.session"].store = store = modules["src.session.store"]
@@ -56,9 +58,28 @@ class OfflineRuntime:
             tools=("write_file", "read_file", "delete_file", "git_push", "run_python"),
             summary=f"Role {aid}",
         )
-        modules["src.context"].build = lambda aid, rid, instruction: [
-            {"role": "system", "content": aid}, {"role": "user", "content": instruction},
+        modules["src.context"].build = lambda aid, rid, instruction, **kw: [
+            {"role": "system", "content": aid},
+            {"role": "user", "content": instruction + kw.get("observations", "")},
         ]
+        modules["src.context"].read_material = lambda aid, rid, ref: "Historical material"
+        class FakeMaterialCache:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def snapshot(self):
+                return {}
+
+            def fetch(self, ref, prompt):
+                return "Historical material"
+
+        modules["src.materials"].MaterialCache = FakeMaterialCache
+        modules["src.progress"].sync_progress = lambda rid: None
+        modules["src.sandbox"].SandboxError = type("SandboxError", (Exception,), {})
+        modules["src.evolution"].record_plan = self.record_plan
+        modules["src.evolution"].record_episode = lambda *a, **kw: None
+        modules["src.evolution"].record_failure = lambda *a, **kw: None
+        modules["src.evolution"].record_tool_result = lambda *a, **kw: None
         self.LLMError = type("LLMError", (RuntimeError,), {})
         modules["src.llm"].LLMError = self.LLMError
         modules["src.llm"].iter_content = self.iter_content
@@ -72,7 +93,7 @@ class OfflineRuntime:
         import src
         self.parent_patch = patch.object(src, "session", modules["src.session"], create=True)
         self.parent_patch.start()
-        api_path = Path(__file__).with_name("d_session_api_snapshot.py")
+        api_path = Path(__file__).resolve().parents[2] / "src" / "session" / "api.py"
         self.api = modules["src.session.api"]
         exec(compile(api_path.read_bytes(), str(api_path), "exec"), self.api.__dict__)
         # Use deterministic ids in tests; leave production id generation intact.
@@ -104,7 +125,8 @@ class OfflineRuntime:
         self.responses[aid].extend(actions)
 
     def iter_content(self, messages, stop=None):
-        aid, instruction = messages[0]["content"], messages[-1]["content"]
+        aid = messages[0]["content"].splitlines()[0]
+        instruction = messages[-1]["content"]
         statuses = {task.assignee: task.status for task in self.api.list_tasks("room_group")}
         self.calls.append((aid, instruction, statuses))
         if not self.responses[aid]:
@@ -128,6 +150,16 @@ class OfflineRuntime:
         if name == "read_file":
             return "print('Hello')"
         return "Tool completed"
+
+    def record_plan(self, room_id, parent_id):
+        group = task_dispatcher.TaskDispatcher.load(room_id, parent_id, backend=self.api).snapshot()
+        event = (room_id, parent_id, group.parent.status)
+        if event in self.experiences:
+            return
+        self.experiences.append(event)
+        if group.parent.status == "done":
+            self.lessons.extend((task.assignee, {"task_id": task.id})
+                                for task in (group.parent, *group.children))
 
     def send(self, text="Write hello.py that prints Hello", room="room_group"):
         self.api.post_message(room, self.human, "chat", text)
