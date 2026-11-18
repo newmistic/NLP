@@ -6,6 +6,7 @@ __pycache__/
 data/rooms/*
 !data/rooms/.gitkeep
 data/resume/
+data/results/
 agents/*/workspace/**
 !agents/*/workspace/.gitkeep
 agents/*/memory/**

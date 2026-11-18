@@ -18,6 +18,18 @@ AGENT_COLOR = {
     "agent:researcher": "#3d5a80",
     "agent:coder": "#9a5b32",
     "agent:reviewer": "#6d5a78",
+    "agent:lead": "#1f6f5b",
+    "agent:dev": "#2f6f8f",
+    "agent:qa": "#8a6232",
+    "agent:release": "#6d5a78",
+    "agent:chief_editor": "#1f4e79",
+    "agent:reporter": "#3d5a80",
+    "agent:fact_checker": "#9a5b32",
+    "agent:editor": "#5c6b7a",
+    "agent:fund_manager": "#6b3f55",
+    "agent:research": "#3d6b58",
+    "agent:risk": "#8a6232",
+    "agent:marketing": "#3d5a80",
 }
 
 AGENT_MARK = {
@@ -25,6 +37,18 @@ AGENT_MARK = {
     "agent:researcher": "R",
     "agent:coder": "C",
     "agent:reviewer": "V",
+    "agent:lead": "L",
+    "agent:dev": "D",
+    "agent:qa": "Q",
+    "agent:release": "R",
+    "agent:chief_editor": "C",
+    "agent:reporter": "J",
+    "agent:fact_checker": "F",
+    "agent:editor": "E",
+    "agent:fund_manager": "M",
+    "agent:research": "A",
+    "agent:risk": "K",
+    "agent:marketing": "P",
 }
 
 

@@ -66,8 +66,10 @@ def test_visible_text_follows_the_model_stream():
 
 
 def test_profiles_define_four_roles():
-    profiles = all_profiles()
-    assert [item.name for item in profiles] == [
+    profiles = {item.id: item for item in all_profiles()}
+    assert [profiles[agent_id].name for agent_id in (
+        "agent:planner", "agent:researcher", "agent:coder", "agent:reviewer",
+    )] == [
         "Planner",
         "Researcher",
         "Coder",
@@ -129,5 +131,7 @@ def test_group_demo_delegates_and_asks_to_deliver(isolated: None):
     handle_turn("room_group")
     assert get_room("room_group").status == "done"
     assert "Delivery confirmed" in format_lessons("agent:coder")
-    prompt = build("agent:coder", "room_group", "do it again")
-    assert "Delivery confirmed" in prompt[0]["content"]
+    prompt = build("agent:coder", "room_group", "写成 main.py", window=0)
+    # Only titles/references are disclosed until the agent asks for a body.
+    assert "Delivery confirmed" not in str(prompt)
+    assert "memory:mem_" in prompt[1]["content"]
