@@ -131,3 +131,32 @@ def test_declined_delivery_is_not_success(runtime):
     send()
     approve("no")
     assert recent("agent:coder")[0]["outcome"] == "Task stopped"
+
+
+def test_memory_read_state_survives_human_pause(runtime, monkeypatch):
+    from src import materials
+    from src.memory import save_memory
+
+    item = save_memory("agent:researcher", title="CSV", task="CSV research", outcome="done",
+                       next_time="Validate missing values", evidence=["verified"], event_id="seed")
+    ref = "memory:" + item["id"]
+    queues, prompts = runtime
+    queues["Researcher"] = deque([{"type": "context", "ref": ref},
+                                  {"type": "pause", "question": "Which file?"},
+                                  {"type": "context", "ref": ref}, REPLY])
+    original, calls = materials.read_material, []
+
+    def read(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(materials, "read_material", read)
+    send()
+    state = orch._load_pending(ROOM)["continuation"]
+    assert state["material_cache"]["stats"]["body_reads"] == 1
+    assert ref in state["material_cache"]["entries"]
+    approve("input.csv")
+    assert len(calls) == 1
+    assert get_room(ROOM).pause.question == "Deliver this result?"
+    research = [p for role, p in prompts if role == "Researcher"]
+    assert "do not request the same memory again" in str(research[-1])

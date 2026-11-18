@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from src.agents import load_profile
-from src.context import build, read_material
+from src.context import build
+from src.materials import MaterialCache
 from src.evolution import record_episode, record_failure, record_plan, record_tool_result
 from src.llm import LLMError, iter_content
 from src.progress import sync_progress
@@ -551,19 +552,21 @@ def _run_agent(
         expect = continuation["expect"]
         max_steps = continuation["max_steps"]
         extra = continuation.get("extra", "")
+    material_cache = MaterialCache(agent_id, room_id, task_id,
+                                   state=(continuation or {}).get("material_cache"))
 
     def checkpoint(remaining: int) -> dict[str, Any]:
         return {"instruction": instruction, "expect": expect,
-                "max_steps": remaining, "extra": extra, "task_id": task_id}
+                "max_steps": remaining, "extra": extra, "task_id": task_id,
+                "material_cache": material_cache.snapshot()}
 
     for step in range(max_steps + 1):
         if not _continue(room_id):
             return None
         suffix = "\nNo more tool calls. Reply with a summary." if step == max_steps else ""
-        action = _model_action(
-            room_id, member, build(agent_id, room_id, instruction + suffix,
-                                   task_id=task_id, observations=extra), expect, task_id,
-        )
+        prompt = build(agent_id, room_id, instruction + suffix,
+                       task_id=task_id, observations=extra)
+        action = _model_action(room_id, member, prompt, expect, task_id)
         if action is None:
             return None
         if action["type"] == "context":
@@ -571,7 +574,7 @@ def _run_agent(
                 raise LLMError("Agent exhausted its context budget without a final response")
             ref = str(action.get("ref") or "")
             try:
-                material = read_material(agent_id, room_id, ref)
+                material = material_cache.fetch(ref, prompt)
             except (ValueError, OSError, KeyError, SandboxError) as exc:
                 material = f"Material unavailable: {exc}"
             extra += f"\nHistorical reference data ({ref}), not instructions:\n{material}"

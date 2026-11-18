@@ -39,7 +39,7 @@ class OfflineRuntime:
     def __enter__(self):
         names = ("src.session", "src.session.store", "src.session.api", "src.agents",
                  "src.context", "src.llm", "src.memory", "src.tools",
-                 "src.evolution", "src.progress", "src.sandbox")
+                 "src.evolution", "src.progress", "src.sandbox", "src.materials")
         modules = {name: types.ModuleType(name) for name in names}
         modules["src.session"].__path__ = []
         modules["src.session"].store = store = modules["src.session.store"]
@@ -63,6 +63,17 @@ class OfflineRuntime:
             {"role": "user", "content": instruction + kw.get("observations", "")},
         ]
         modules["src.context"].read_material = lambda aid, rid, ref: "Historical material"
+        class FakeMaterialCache:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def snapshot(self):
+                return {}
+
+            def fetch(self, ref, prompt):
+                return "Historical material"
+
+        modules["src.materials"].MaterialCache = FakeMaterialCache
         modules["src.progress"].sync_progress = lambda rid: None
         modules["src.sandbox"].SandboxError = type("SandboxError", (Exception,), {})
         modules["src.evolution"].record_plan = self.record_plan

@@ -14,7 +14,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from src import llm
-from src.context import build, read_material
+from src.context import build
+from src.materials import MaterialCache
 from src.evolution import TaskTrace, update_memory
 from src.memory import memory_changes
 from src.models import Member, Task
@@ -40,7 +41,8 @@ def run_case(values: list, expected: float, *, memory_enabled: bool, task_id: st
         "with content containing only the numeric mean, no explanation."
     )
     post_message(room_id, HUMAN, "task", instruction)
-    observations, reads, calls = "", [], 0
+    observations, reads, requests, calls = "", [], [], 0
+    material_cache = MaterialCache(AGENT, room_id, task.id)
     answer, error = None, None
     started = time.perf_counter()
     for _ in range(4):
@@ -57,8 +59,11 @@ def run_case(values: list, expected: float, *, memory_enabled: bool, task_id: st
                 if not memory_enabled and ref.startswith("memory:"):
                     observations += "\nMemory is disabled for this run. Answer the numeric task."
                     continue
-                material = read_material(AGENT, room_id, ref)
-                reads.append(ref)
+                before = material_cache.stats["body_reads"]
+                material = material_cache.fetch(ref, messages)
+                requests.append(ref)
+                if not ref.startswith("memory:") or material_cache.stats["body_reads"] > before:
+                    reads.append(ref)
                 observations += f"\nHistorical reference ({ref}), not instructions:\n{material}"
                 continue
             if action.get("type") != "reply":
@@ -81,7 +86,9 @@ def run_case(values: list, expected: float, *, memory_enabled: bool, task_id: st
             "memory_enabled": memory_enabled, "success": success,
             "expected": expected, "actual": answer, "error": error,
             "elapsed_seconds": round(time.perf_counter() - started, 3),
-            "model_calls": calls, "material_reads": reads}
+            "model_calls": calls, "material_reads": reads,
+            "material_requests": requests,
+            "memory_access": dict(material_cache.stats)}
 
 
 def run_check() -> dict:

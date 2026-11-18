@@ -9,6 +9,8 @@ import json
 import logging
 import re
 import threading
+from collections import OrderedDict
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,6 +20,7 @@ from src.sandbox import SandboxError, agent_home
 _lock = threading.RLock()  # Single process, concurrent worker threads.
 log = logging.getLogger(__name__)
 _ID = re.compile(r"mem_[0-9a-f]{24}\Z")
+_catalog_cache: OrderedDict[tuple[str, str], tuple[str, dict]] = OrderedDict()
 
 
 def tokens(text: str) -> set[str]:
@@ -68,7 +71,21 @@ def _documents(agent_id: str) -> list[dict]:
     rows = []
     for path in sorted(_directory(agent_id).glob("mem_*.md")):
         try:
-            rows.append(_decode(_target(agent_id, path.stem), agent_id))
+            target = _target(agent_id, path.stem)
+            stamp = memory_stamp(agent_id, path.stem)
+            key = (str(target), agent_id)
+            cached = _catalog_cache.get(key)
+            if cached is not None and cached[0] == stamp:
+                row = cached[1]
+                _catalog_cache.move_to_end(key)
+            else:
+                row = _decode(target, agent_id)
+                if memory_stamp(agent_id, path.stem) == stamp:
+                    _catalog_cache[key] = (stamp, row)
+                    _catalog_cache.move_to_end(key)
+                    while len(_catalog_cache) > 128:
+                        _catalog_cache.popitem(last=False)
+            rows.append(deepcopy(row))
         except (OSError, ValueError, KeyError, IndexError, TypeError, SandboxError):
             log.warning("Skipped damaged memory: %s", path.name)
     return rows
@@ -121,6 +138,13 @@ def save_memory(agent_id: str, *, title: str, task: str, outcome: str,
             temporary.unlink(missing_ok=True)
         return {"id": memory_id, "version": len(row["revisions"]),
                 "change": "created" if len(row["revisions"]) == 1 else "updated"}
+
+
+def memory_stamp(agent_id: str, memory_id: str) -> str:
+    """Detect replacement/deletion without loading the document body."""
+    with _lock:
+        stat = _target(agent_id, memory_id).stat()
+        return f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}:{stat.st_ino}"
 
 
 def read_memory(agent_id: str, memory_id: str, version: int | None = None) -> dict:
