@@ -2,8 +2,9 @@ from pathlib import Path
 
 import pytest
 
+from src.agents import FOLDERS, load_profile
 from src.sandbox import set_agent_root, workspace
-from src.tools import run
+from src.tools import TOOL_USAGE, run, run_execution, tool_usage
 
 CODER = "agent:coder"
 
@@ -35,7 +36,9 @@ def test_edit_file_error_branches():
         run(CODER, "edit_file", {"path": "a.md", "old": "zzz", "new": "b"})
         == "Text not found in the file"
     )
-    assert run(CODER, "edit_file", {"path": "a.md", "old": "", "new": "b"}) == "Missing text to replace"
+    assert run(CODER, "edit_file", {"path": "a.md", "old": "", "new": "b"}) == (
+        "Missing required argument 'old': provide the exact existing text to replace"
+    )
 
 
 def test_blocked_document_formats():
@@ -51,13 +54,28 @@ def test_run_python_inline_and_path():
     assert run(CODER, "run_python", {"path": "hello.py"}) == "Hello"
 
 
+def test_run_python_structured_success_and_failure():
+    success = run_execution(CODER, "run_python", {"code": "print('ok')"})
+    assert (success.ok, success.exit_code, success.output, success.status) == (True, 0, "ok", "passed")
+    failure = run_execution(CODER, "run_python", {"code": "raise ValueError('bad')"})
+    assert failure.ok is False
+    assert failure.exit_code == 1
+    assert failure.status == "failed"
+    assert "ValueError: bad" in failure.output
+
+
 def test_run_python_empty_code():
-    assert run(CODER, "run_python", {"code": "  "}) == "No code to run"
+    result = run_execution(CODER, "run_python", {"code": "  "})
+    assert (result.ok, result.exit_code, result.output, result.status) == (
+        False, None, "No code to run", "failed",
+    )
 
 
 def test_run_python_timeout():
-    result = run(CODER, "run_python", {"code": "import time; time.sleep(15)"})
-    assert result == "Stopped after 10 seconds"
+    result = run_execution(CODER, "run_python", {"code": "import time; time.sleep(15)"})
+    assert (result.ok, result.exit_code, result.output, result.status) == (
+        False, None, "Stopped after 10 seconds", "timeout",
+    )
 
 
 def test_run_tests_passing():
@@ -71,7 +89,18 @@ def test_run_tests_passing():
 
 
 def test_run_tests_without_test_files():
-    assert "no tests ran" in run(CODER, "run_tests", {}).lower()
+    result = run_execution(CODER, "run_tests", {})
+    assert "no tests ran" in result.output.lower()
+    assert (result.ok, result.exit_code, result.status) == (False, 5, "no_tests")
+
+
+def test_run_tests_failure_has_exit_code():
+    run(CODER, "write_file", {"path": "test_failure.py", "content": "def test_failure():\n    assert False\n"})
+    result = run_execution(CODER, "run_tests", {})
+    assert result.ok is False
+    assert result.exit_code == 1
+    assert result.status == "failed"
+    assert "1 failed" in result.output
 
 
 def test_gated_tools_need_permission():
@@ -93,6 +122,15 @@ def test_search_and_fetch_validate_arguments():
         run(CODER, "fetch_url", {"url": "ftp://example.com"})
         == "URL must start with http:// or https://"
     )
+
+
+def test_tool_usage_covers_every_profile_tool():
+    configured = {name for agent_id in FOLDERS for name in load_profile(agent_id).tools}
+    assert configured == set(TOOL_USAGE)
+    usage = tool_usage(("edit_file",))
+    assert '- edit_file: {"path":' in usage
+    assert '"old":"必须精确匹配的原文，必填且不能为空"' in usage
+    assert "- search:" not in usage
 
 
 def test_unknown_tool():

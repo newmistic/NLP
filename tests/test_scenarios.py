@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from src.agents import load_profile
 from src.models import Member
 from src.orchestrator import handle_turn
 from src.sandbox import set_agent_root
@@ -26,6 +27,24 @@ def test_each_scenario_has_its_own_group(tmp_path: Path):
     direct = get_room("room_private_lead")
     assert [member.id for member in direct.members] == ["human:yan", "agent:lead"]
     store.set_data_root(None)
+
+
+def test_course_scenario_tool_permissions():
+    expected = {
+        "lead": (),
+        "dev": ("list_files", "read_file", "write_file", "edit_file", "run_python"),
+        "qa": ("list_files", "read_file", "run_tests"),
+        "release": ("list_files", "read_file", "write_file"),
+        "chief_editor": (),
+        "reporter": ("search", "fetch_url"),
+        "fact_checker": ("search", "fetch_url"),
+        "editor": ("list_files", "read_file", "write_file", "edit_file"),
+        "fund_manager": (),
+        "research": ("search", "fetch_url"),
+        "risk": ("list_files", "read_file"),
+        "marketing": ("list_files", "read_file", "write_file", "edit_file"),
+    }
+    assert {role: load_profile(f"agent:{role}").tools for role in expected} == expected
 
 
 def test_scenario_group_replies_in_member_order(tmp_path: Path, monkeypatch):

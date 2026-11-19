@@ -87,3 +87,7 @@
 页面在保存人的发言后调用 `handle_turn(room_id)`，回复一条一条出现。单聊只让该房间的那一个智能体发言。
 
 已有工具：`search`、`fetch_url`、`read_file`、`write_file`、`append_file`、`edit_file`、`list_files`、`delete_file`、`run_python`、`run_tests`、`git_commit`、`git_push`。`write_file` 和 `append_file` 会拒绝 `.pdf`、`.docx`、`.pptx`。
+
+角色只能调用自己 `profile.md` 中列出的工具。跨阶段产物通过接收角色工作区的 `handoff/` 快照传递，不开放其他角色的工作目录。
+
+`run_python` 和 `run_tests` 可通过 `run_execution()` 返回含 `ok`、`exit_code`、`output`、`status` 的结构化结果；原 `run()` 仍返回文本。子进程只以对应工作区为当前目录并设置超时，这不是操作系统级进程隔离，只能用于可信代码和可信临时工作区，不能据此执行不可信任务。

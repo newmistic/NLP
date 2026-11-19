@@ -8,12 +8,11 @@ import json
 import re
 import subprocess
 import sys
-from dataclasses import replace
 from textwrap import dedent
 
 import pytest
 
-from src import context, memory, orchestrator
+from src import memory, orchestrator
 from src.agents import load_profile
 from src.evaluation import load_reports
 from src.sandbox import workspace
@@ -60,6 +59,20 @@ BOOKING_CHECK = dedent('''\
     print("Verified availability, duplicate booking rejection, and cancellation")
     ''')
 
+BOOKING_TEST = dedent('''\
+    from booking import available, book, cancel
+
+
+    def test_booking_flow(tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert available("A", "2026-11-20", "09:00")
+        assert book("A", "2026-11-20", "09:00", 30)
+        assert not book("A", "2026-11-20", "09:00", 45)
+        cancel(0)
+        assert available("A", "2026-11-20", "09:00")
+        assert book("A", "2026-11-20", "09:00", 60)
+    ''')
+
 DASHBOARD_SOURCE = dedent('''\
     from booking import records
 
@@ -75,25 +88,6 @@ DASHBOARD_SOURCE = dedent('''\
                     totals["minutes"] += row["minutes"]
         return summary
     ''')
-
-
-def _grant_test_tools(monkeypatch, permitted):
-    def with_test_permissions(agent_id):
-        profile = load_profile(agent_id)
-        return replace(profile, tools=permitted.get(agent_id, profile.tools))
-
-    monkeypatch.setattr(orchestrator, "load_profile", with_test_permissions)
-    monkeypatch.setattr(context, "load_profile", with_test_permissions)
-
-
-@pytest.fixture
-def software_tool_permissions(monkeypatch):
-    # Exercise the D/C contract with role grants confined to the test fixture.
-    _grant_test_tools(monkeypatch, {
-        "agent:dev": ("read_file", "write_file", "edit_file", "run_python", "delete_file"),
-        "agent:qa": ("read_file", "run_python", "run_tests"),
-        "agent:release": ("read_file", "write_file"),
-    })
 
 
 SOFTWARE_ROOM = "room_group_software"
@@ -146,7 +140,20 @@ def _tool(name, **args):
     return {"type": "tool", "name": name, "args": args}
 
 
-def test_software_team_runs_qa_then_releases_and_extends_its_own_records(runtime, software_tool_permissions):
+def _stub_retrieval(monkeypatch):
+    live_tool = orchestrator.run_tool
+
+    def retrieve(agent_id, name, args, **kwargs):
+        if name == "search":
+            return "Dated source: https://example.test/report"
+        if name == "fetch_url":
+            return "Retrieved report with attributable findings and limitations."
+        return live_tool(agent_id, name, args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run_tool", retrieve)
+
+
+def test_software_team_runs_qa_then_releases_and_extends_its_own_records(runtime):
     provider, human, root = runtime
     room_id = SOFTWARE_ROOM
     first_plan = _software_plan("Meeting-room booking system", "Build the booking module",
@@ -154,21 +161,22 @@ def test_software_team_runs_qa_then_releases_and_extends_its_own_records(runtime
     provider.queue("lead", first_plan)
     provider.queue(
         "dev", _tool("write_file", path="booking.py", content=BOOKING_SOURCE),
+        _tool("write_file", path="test_booking.py", content=BOOKING_TEST),
         _tool("run_python", code="from booking import *\n" + BOOKING_CHECK),
         _reply("Booking module is booking.py. Its data is persisted in bookings.json."),
     )
 
     def check_booking(messages):
         review_workspace = workspace("agent:qa")
-        staged_file, = (review_workspace / "handoff").rglob("booking.py")
+        staged_file, = (review_workspace / "handoff").rglob("test_booking.py")
         local_path = staged_file.relative_to(review_workspace).as_posix()
-        assert staged_file.read_text(encoding="utf-8") == BOOKING_SOURCE
+        assert staged_file.read_text(encoding="utf-8") == BOOKING_TEST
         assert local_path in messages[-1]["content"]
-        return _tool("run_python", code=f"import runpy\nglobals().update(runpy.run_path({local_path!r}))\n" + BOOKING_CHECK)
+        return _tool("run_tests", path=local_path)
 
     def approve_booking(messages):
-        assert "Result from run_python:" in messages[-1]["content"]
-        assert "Verified availability, duplicate booking rejection, and cancellation" in messages[-1]["content"]
+        assert "Result from run_tests:" in messages[-1]["content"]
+        assert "1 passed" in messages[-1]["content"]
         return _review(True, "QA independently checked booking and cancellation")
 
     def release_booking(messages):
@@ -189,7 +197,8 @@ def test_software_team_runs_qa_then_releases_and_extends_its_own_records(runtime
     assert list(dict.fromkeys(roles)) == ["lead", "dev", "qa", "release"]
     coder_workspace = workspace("agent:dev")
     previous_records = (coder_workspace / "bookings.json").read_bytes()
-    assert (workspace("agent:qa") / "bookings.json").read_bytes() == previous_records
+    qa_records = list((workspace("agent:qa") / "handoff").rglob("bookings.json"))
+    assert any(path.read_bytes() == previous_records for path in qa_records)
     assert "QA checked cancellation" in (workspace("agent:release") / "release-notes.md").read_text()
     release_manager = api.get_room(room_id).member_by_id("agent:release")
     for index in range(15):
@@ -242,13 +251,14 @@ def test_software_team_runs_qa_then_releases_and_extends_its_own_records(runtime
     assert reports.keys() == {first_request.id, second_request.id}
     assert all(report["room_id"] == room_id and report["overall_success"] for report in reports.values())
     first_tools = reports[first_request.id]["tool_results"]
-    assert any(event["agent_id"] == "agent:qa" and event["name"] == "run_python"
-               and "Verified availability" in event["output"] for event in first_tools)
+    assert any(event["agent_id"] == "agent:qa" and event["name"] == "run_tests"
+               and event["ok"] is True and event["exit_code"] == 0
+               and "1 passed" in event["output"] for event in first_tools)
     assert any("QA independently checked" in str(lesson["evidence"])
                for lesson in memory.recent("agent:qa"))
 
 
-def test_graph_resumes_review_and_retries_only_its_revision_branch(runtime, software_tool_permissions):
+def test_graph_resumes_review_and_retries_only_its_revision_branch(runtime):
     provider, human, root = runtime
     room_id = SOFTWARE_ROOM
     plan = {"type": "plan", "summary": "Check a selected greeting", "stages": [
@@ -290,11 +300,12 @@ def test_graph_resumes_review_and_retries_only_its_revision_branch(runtime, soft
     assert stages[initial_tasks["Summarize the result and prior notes"]]["execution_count"] == 1
 
 
-def test_original_software_roles_cannot_claim_delivery_without_granted_tools(runtime):
+def test_software_roles_cannot_use_tools_outside_their_grants(runtime):
     provider, human, root = runtime
-    assert load_profile("agent:dev").tools == ()
+    assert "write_file" in load_profile("agent:dev").tools
+    assert "run_tests" not in load_profile("agent:dev").tools
     provider.queue("lead", _software_plan("Compile the requested system", "Build it", "Verify it", "Publish it"))
-    provider.queue("dev", _tool("write_file", path="main.py", content="print('app')\n"),
+    provider.queue("dev", _tool("run_tests", path="main.py"),
                    _reply("The system is finished."))
     provider.queue("qa", _review(True, "The model claims it passes"))
     provider.queue("release", _reply("The model claims it shipped"))
@@ -326,11 +337,61 @@ def test_ordinary_scenario_discussion_pauses_and_resumes_remaining_roster(runtim
     assert not (root / "evaluations").exists()
 
 
+def test_newsroom_retrieves_sources_and_editor_writes_markdown(runtime, monkeypatch):
+    provider, human, root = runtime
+    _stub_retrieval(monkeypatch)
+    room_id = "room_group_newsroom"
+    provider.queue("chief_editor", {"type": "plan", "summary": "Report with checked sources",
+                                    "skill": "newsroom_reporting", "stages": [
+        _stage("reporting", "reporter", "Gather a traceable source"),
+        _stage("checking", "fact_checker", "Check the source", "reporting", kind="review"),
+        _stage("draft", "editor", "Write the checked article", "checking"),
+    ]})
+    provider.queue("reporter", _tool("search", query="AI writing detection"),
+                   _tool("fetch_url", url="https://example.test/report"),
+                   _reply("Source gathered with its date and scope."))
+    provider.queue("fact_checker", _tool("fetch_url", url="https://example.test/report"),
+                   _review(True, "The claim is supported within the stated scope."))
+    provider.queue("editor", _tool("write_file", path="article.md",
+                                   content="# Report\n\nSource: https://example.test/report\n"),
+                   _reply("article.md is ready."))
+    _send(room_id, human, "Write a short sourced report about AI writing detection.")
+    _answer(room_id, human, "yes")
+    assert (workspace("agent:editor") / "article.md").is_file()
+    report = load_reports(root / "evaluations")[0]
+    assert report["overall_success"] is True
+    assert {event["name"] for event in report["tool_results"]} == {"search", "fetch_url", "write_file"}
+
+
+def test_fund_research_and_marketing_write_markdown(runtime, monkeypatch):
+    provider, human, root = runtime
+    _stub_retrieval(monkeypatch)
+    room_id = "room_group_fund"
+    provider.queue("fund_manager", {"type": "plan", "summary": "Prepare an investment brief",
+                                    "skill": "fund_proposal", "stages": [
+        _stage("research", "research", "Gather market evidence"),
+        _stage("risk", "risk", "Review evidence limitations", "research", kind="review"),
+        _stage("brief", "marketing", "Write an accessible investment brief", "risk"),
+    ]})
+    provider.queue("research", _tool("search", query="semiconductor market outlook"),
+                   _tool("fetch_url", url="https://example.test/report"),
+                   _reply("Market evidence and assumptions are recorded."))
+    provider.queue("risk", _review(True, "Risks and evidence limits are explicit."))
+    provider.queue("marketing", _tool("write_file", path="brief.md",
+                                      content="# Investment brief\n\nEvidence, assumptions, and risks.\n"),
+                   _reply("brief.md is ready."))
+    _send(room_id, human, "Prepare a short semiconductor investment brief.")
+    _answer(room_id, human, "yes")
+    assert (workspace("agent:marketing") / "brief.md").is_file()
+    report = load_reports(root / "evaluations")[0]
+    assert report["overall_success"] is True
+    assert {event["name"] for event in report["tool_results"]} == {"search", "fetch_url", "write_file"}
+
+
 @pytest.mark.parametrize("valid", [True, False])
-def test_fund_html_gate_validates_the_actual_stage_artifact(runtime, monkeypatch, valid):
+def test_fund_html_gate_validates_the_actual_stage_artifact(runtime, valid):
     provider, human, root = runtime
     room_id = "room_group_fund"
-    _grant_test_tools(monkeypatch, {"agent:marketing": ("write_file",)})
     provider.queue("fund_manager", {"type": "plan", "summary": "Prepare the investment team deck",
                                     "skill": "html_slides", "stages": [
         _stage("deck", "marketing", "Write the standalone presentation"),

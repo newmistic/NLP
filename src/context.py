@@ -10,6 +10,7 @@ from src.memory import read_memory, search_memories
 from src.progress import render_progress, require_member
 from src.session.api import list_messages
 from src.session.history import list_history, load_history
+from src.tools import tool_usage
 
 
 def build(agent_id: str, room_id: str, instruction: str, *, task_id: str | None = None,
@@ -25,11 +26,15 @@ def build(agent_id: str, room_id: str, instruction: str, *, task_id: str | None 
     all_messages = list_messages(room_id)
     messages = all_messages[-window:] if window > 0 else []
     tool_text = "、".join(profile.tools) if profile.tools else "无"
+    tool_details = tool_usage(profile.tools) or "无"
     system = f"""你是 {profile.name}。
 {profile.body}
 
 简介：{profile.summary}
 可用工具：{tool_text}
+工具参数格式：
+{tool_details}
+调用工具时必须填写全部必填参数。edit_file 的 old 必须是要替换的原文，不能为空或省略。
 工作目录只属于你。不要访问别人的目录。
 删除文件和 git push 不能直接执行，必须先向人请求许可。
 

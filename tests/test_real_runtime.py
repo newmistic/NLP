@@ -299,7 +299,7 @@ def test_review_revision_edits_real_files_and_reuses_the_same_tasks(runtime):
     report = load_reports(root / "evaluations")[0]
     checks = [event for event in report["tool_results"] if event["name"] == "run_python"]
     assert [event["output"] for event in checks] == ["Wrong", "Hello"]
-    assert all(event["ok"] is None for event in checks)
+    assert all(event["ok"] is True and event["exit_code"] == 0 for event in checks)
     assert len({event["task_id"] for event in checks}) == 1
     assert {task.id for task in tasks} == {task.id for task in api.list_tasks("room_group")}
     assert report["subtasks"][1]["execution_count"] == 2
