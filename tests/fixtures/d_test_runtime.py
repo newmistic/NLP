@@ -86,6 +86,7 @@ class OfflineRuntime:
         modules["src.memory"].add_lesson = lambda aid, **kw: self.lessons.append((aid, kw))
         modules["src.tools"].GATED = {"delete_file", "git_push"}
         modules["src.tools"].run = self.run_tool
+        modules["src.tools"].run_execution = self.run_execution
         self.module_patch = patch.dict(sys.modules, modules)
         self.module_patch.start()
         # The real dispatcher lazily imports src.session.api. Keep the package
@@ -150,6 +151,10 @@ class OfflineRuntime:
         if name == "read_file":
             return "print('Hello')"
         return "Tool completed"
+
+    def run_execution(self, agent, name, args):
+        output = self.run_tool(agent, name, args)
+        return SimpleNamespace(ok=True, exit_code=0, output=output, status="passed")
 
     def record_plan(self, room_id, parent_id):
         group = task_dispatcher.TaskDispatcher.load(room_id, parent_id, backend=self.api).snapshot()

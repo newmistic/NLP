@@ -9,6 +9,7 @@ import subprocess
 import sys
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,33 @@ GATED = {"delete_file", "git_push"}
 
 # 课程约束 2.4：文档产出只用纯文本格式，不解析也不生成专有格式。
 BLOCKED_EXTENSIONS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
+
+TOOL_USAGE = {
+    "search": '{"query":"搜索关键词"}',
+    "fetch_url": '{"url":"http(s) 地址"}',
+    "read_file": '{"path":"工作区相对路径"}',
+    "write_file": '{"path":"工作区相对路径","content":"完整文件内容"}',
+    "append_file": '{"path":"工作区相对路径","content":"追加内容"}',
+    "edit_file": '{"path":"工作区相对路径","old":"必须精确匹配的原文，必填且不能为空","new":"替换后的文本"}',
+    "list_files": "{}",
+    "delete_file": '{"path":"工作区相对路径"}',
+    "run_python": '{"code":"要执行的 Python 代码"} 或 {"path":"要执行的 Python 文件"}',
+    "run_tests": '{"path":"可选，测试文件或目录"}',
+    "git_commit": '{"message":"提交说明"}',
+    "git_push": "{}",
+}
+
+
+def tool_usage(names: tuple[str, ...]) -> str:
+    return "\n".join(f"- {name}: {TOOL_USAGE[name]}" for name in names if name in TOOL_USAGE)
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    ok: bool
+    exit_code: int | None
+    output: str
+    status: str
 
 
 def run(agent_id: str, name: str, args: dict[str, Any], approved: bool = False) -> str:
@@ -45,10 +73,8 @@ def run(agent_id: str, name: str, args: dict[str, Any], approved: bool = False) 
             return _list(agent_id)
         if name == "delete_file":
             return _delete(agent_id, str(args.get("path", "")))
-        if name == "run_python":
-            return _python(agent_id, args)
-        if name == "run_tests":
-            return _tests(agent_id, str(args.get("path", "")))
+        if name in {"run_python", "run_tests"}:
+            return run_execution(agent_id, name, args).output
         if name == "git_commit":
             return _git_commit(agent_id, str(args.get("message", "update")))
         if name == "git_push":
@@ -58,6 +84,19 @@ def run(agent_id: str, name: str, args: dict[str, Any], approved: bool = False) 
     except subprocess.TimeoutExpired:
         return "Stopped after 10 seconds"
     return f"Unknown tool: {name}"
+
+
+def run_execution(agent_id: str, name: str, args: dict[str, Any]) -> ExecutionResult:
+    try:
+        if name == "run_python":
+            return _python(agent_id, args)
+        if name == "run_tests":
+            return _tests(agent_id, str(args.get("path", "")))
+    except SandboxError as exc:
+        return ExecutionResult(False, None, str(exc), "failed")
+    except subprocess.TimeoutExpired:
+        return ExecutionResult(False, None, "Stopped after 10 seconds", "timeout")
+    raise ValueError(f"Not an execution tool: {name}")
 
 
 def _search(query: str) -> str:
@@ -136,7 +175,7 @@ def _append(agent_id: str, path: str, content: str) -> str:
 
 def _edit(agent_id: str, path: str, old: str, new: str) -> str:
     if not old:
-        return "Missing text to replace"
+        return "Missing required argument 'old': provide the exact existing text to replace"
     target = resolve(agent_id, path)
     if not target.exists() or not target.is_file():
         return f"No such file: {path}"
@@ -169,7 +208,7 @@ def _delete(agent_id: str, path: str) -> str:
     return f"Deleted {path}"
 
 
-def _python(agent_id: str, args: dict[str, Any]) -> str:
+def _python(agent_id: str, args: dict[str, Any]) -> ExecutionResult:
     root = workspace(agent_id)
     if args.get("path"):
         script = resolve(agent_id, str(args["path"]))
@@ -177,7 +216,7 @@ def _python(agent_id: str, args: dict[str, Any]) -> str:
     else:
         code = str(args.get("code", ""))
         if not code.strip():
-            return "No code to run"
+            return ExecutionResult(False, None, "No code to run", "failed")
         command = [sys.executable, "-c", code]
     result = subprocess.run(
         command,
@@ -188,10 +227,12 @@ def _python(agent_id: str, args: dict[str, Any]) -> str:
         check=False,
     )
     output = (result.stdout + result.stderr).strip()
-    return (output or "Finished with no output")[:2000]
+    output = (output or "Finished with no output")[:2000]
+    return ExecutionResult(result.returncode == 0, result.returncode, output,
+                           "passed" if result.returncode == 0 else "failed")
 
 
-def _tests(agent_id: str, path: str) -> str:
+def _tests(agent_id: str, path: str) -> ExecutionResult:
     root = workspace(agent_id)
     command = [sys.executable, "-m", "pytest", "-q"]
     if path.strip():
@@ -206,11 +247,15 @@ def _tests(agent_id: str, path: str) -> str:
             check=False,
         )
     except FileNotFoundError:
-        return "pytest is not installed"
+        return ExecutionResult(False, None, "pytest is not installed", "failed")
     except subprocess.TimeoutExpired:
-        return "Tests stopped after 60 seconds"
+        return ExecutionResult(False, None, "Tests stopped after 60 seconds", "timeout")
     output = (result.stdout + result.stderr).strip()
-    return (output or "Tests finished with no output")[:2000]
+    output = (output or "Tests finished with no output")[:2000]
+    if result.returncode == 5:
+        return ExecutionResult(False, 5, output, "no_tests")
+    return ExecutionResult(result.returncode == 0, result.returncode, output,
+                           "passed" if result.returncode == 0 else "failed")
 
 
 def _git(agent_id: str, *args: str) -> subprocess.CompletedProcess[str]:

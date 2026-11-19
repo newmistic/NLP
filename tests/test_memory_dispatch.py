@@ -12,6 +12,7 @@ from src.models import Member
 from src.sandbox import set_agent_root
 from src.session import store
 from src.session.api import ensure_default_rooms, get_room, list_tasks, post_message, resume_room
+from src.tools import ExecutionResult
 
 ROOM = "room_group"
 HUMAN = Member("human:yan", "human", "yan")
@@ -120,8 +121,8 @@ def test_tool_evidence_keeps_output_beyond_chat_preview(runtime, monkeypatch):
     queues, _ = runtime
     queues["Coder"] = deque([{"type": "tool", "name": "run_python", "args": {"code": "print(1)"}}, REPLY])
     output = "X" * 2200 + " IMPORTANT TEST DETAIL"
-    monkeypatch.setattr(orch, "run_tool", lambda aid, name, args, **kw:
-                        output if name == "run_python" else "Workspace is empty")
+    monkeypatch.setattr(orch, "run_execution", lambda aid, name, args:
+                        ExecutionResult(True, 0, output, "passed"))
     send()
     approve()
     assert output in str(recent("agent:coder")[0]["evidence"])

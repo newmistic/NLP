@@ -44,7 +44,7 @@ from src.stage_handoffs import (
     save_delivery_handoff,
 )
 from src.task_dispatcher import DispatchError, Stage, TaskDispatcher, TaskGroup, coordinator_for
-from src.tools import GATED, run as run_tool
+from src.tools import GATED, run as run_tool, run_execution
 
 _stops: dict[str, threading.Event] = {}
 _jobs: dict[str, threading.Thread] = {}
@@ -1055,10 +1055,15 @@ def _run_agent(
                              "continuation": checkpoint(max_steps - step - 1)},
                 )
                 return None
-            result = run_tool(agent_id, name, args)
+            execution = run_execution(agent_id, name, args) if name in {"run_python", "run_tests"} else None
+            result = execution.output if execution is not None else run_tool(agent_id, name, args)
             extra += f"\nResult from {name}:\n{result[:1500]}"
             _save_stage_checkpoint(room_id, agent_id, checkpoint(max_steps - step - 1))
-            _record_scoped_tool(room_id, task_id, agent_id, name, args, result)
+            _record_scoped_tool(
+                room_id, task_id, agent_id, name, args, result,
+                ok=execution.ok if execution is not None else None,
+                exit_code=execution.exit_code if execution is not None else None,
+            )
             if not _emit(room_id, member, "tool_result", f"{name}: {result[:500]}", task_id=task_id):
                 return None
             continue
@@ -1382,10 +1387,11 @@ def _save_stage_checkpoint(room_id: str, agent_id: str, continuation: dict[str, 
 def _record_scoped_tool(
     room_id: str, task_id: str | None, agent_id: str, name: str,
     args: dict[str, Any], result: str, *, ok: bool | None = None,
+    exit_code: int | None = None,
 ) -> None:
     event = {"agent_id": agent_id, "task_id": task_id, "name": name,
              "path": str(args.get("path") or ""), "output": result[:4000],
-             "ok": ok, "exit_code": None}
+             "ok": ok, "exit_code": exit_code}
     if _current_conversation(room_id):
         if get_room(room_id).kind == "group":
             state = _load_group(room_id)
