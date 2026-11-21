@@ -25,7 +25,7 @@ def test_page_generates_executes_and_delivers_real_artifact(runtime, monkeypatch
         monkeypatch.setenv("HKGAI_BASE_URL", base)
         monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
         monkeypatch.setenv("SESSION_DATA_ROOT", str(root / "rooms"))
-        app = AppTest.from_file(Path(__file__).resolve().parents[1] / "src/ui/app.py")
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src/ui/app.py"))
         app.run(timeout=30)
         assert not app.exception
         app.query_params["room"] = "room_group"

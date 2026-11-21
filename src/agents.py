@@ -47,7 +47,7 @@ def _labeled(line: str, labels: tuple[str, ...]) -> str | None:
 
 def load_profile(agent_id: str) -> AgentProfile:
     folder = FOLDERS[agent_id]
-    text = (ROOT / "agents" / folder / "profile.md").read_text(encoding="utf-8")
+    text = (ROOT / "agents" / folder / "profile.md").read_text(encoding="utf-8-sig")
     name = ""
     summary = ""
     tools: tuple[str, ...] = ()

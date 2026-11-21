@@ -42,6 +42,7 @@ def test_room_membership_and_private_isolation():
 def test_tool_prompt_explains_only_permitted_arguments():
     prompt = build("agent:dev", "room_private_dev", "edit a file")
     system = prompt[0]["content"]
+    assert system.startswith("你是 Software Developer。\n")
     assert '- edit_file: {"path":' in system
     assert '"old":"必须精确匹配的原文，必填且不能为空"' in system
     assert "- search:" not in system
