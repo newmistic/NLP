@@ -17,6 +17,40 @@ from src.session import store
 log = logging.getLogger(__name__)
 TERMINAL = {"done", "failed", "stopped", "replied"}
 
+# These are observations in the recorded trace, not inferred root causes.
+_FAILURE_LESSONS = (
+    (("malformed action", "invalid model action", "jsondecodeerror"),
+     "Action format", "action-format",
+     "只返回一个合法 JSON 动作；工具返回由宿主提供，不拼接第二个动作或模拟 system/工具结果。"),
+    (("returned empty content", "empty model response"),
+     "Empty response", "empty-response",
+     "检查模型返回是否为空；保留未完成进度，在有限重试后明确停止，不把空回复当作完成。"),
+    (("rate limit", "request failed: 429", "quota exhausted"),
+     "Rate limit", "rate-limit",
+     "先确认可用额度；限流只做有限退避重试，仍失败就保存进度，避免连续空转调用。"),
+    (("unexpected_eof", "ssleoferror", "could not reach", "connectionreseterror"),
+     "Connection failure", "connection-failure",
+     "先检查模型或来源连接；只对短暂故障有限重试，已输出的流不要重放，连接失败时保留未完成状态。"),
+    (("no summary found", "no event verified", "no citable sources"),
+     "Retrieval gap", "retrieval-gap",
+     "搜索无结果不等于没有事实；改用具体关键词或可核验的一手网址，仍无证据就标明未核实，不编造来源。"),
+    (("client challenge", "javascript is disabled", "access denied", "captcha"),
+     "Source unavailable", "source-unavailable",
+     "抓取到挑战页或拒绝访问页不能当作正文；尝试可访问的一手来源，逐条核对标题、日期和内容。"),
+    (("no tests ran", "no tests collected", "no collectors"),
+     "No executable tests", "no-tests-collected",
+     "先确认验收工具适合产物；没有收集到测试不算通过，网页需验证交互、数据保存和实际文件变化。"),
+    (("missing values", "missing value", "missing measurements", "missing marker"),
+     "Missing values", "missing-values",
+     "先确认数据约定的缺失标记，按约定过滤后再聚合；不要把数值占位符当作有效观测，重新计算并验证样例。"),
+    (("filenotfound", "no such file", "missing input", "missing file", "缺失"),
+     "Missing input", "missing-input",
+     "先检查输入数据与依赖文件是否缺失；交接路径必须在当前角色自己的目录中解析，确认文件存在后再执行。"),
+    (("timeout", "timed out", "stopped after", "超时"),
+     "Timeout", "timeout",
+     "先检查执行时限，将耗时步骤拆分后分别验证；记录中的超时不能当作成功。"),
+)
+
 
 @dataclass(frozen=True)
 class TaskTrace:
@@ -44,12 +78,15 @@ def summarize_task(trace: TaskTrace, summarizer: Callable[[TaskTrace], str] | No
         except Exception:
             log.exception("Experience summarizer failed; retaining factual fallback")
     evidence = "\n".join(trace.evidence)
+    lessons = []
+    if trace.status in {"failed", "stopped"}:
+        lower = evidence.casefold()
+        lessons = [(label, tag, advice) for terms, label, tag, advice in _FAILURE_LESSONS
+                   if any(term in lower for term in terms)][:3]
     if not strategy:
         lower = evidence.casefold()
-        if any(term in lower for term in ("timeout", "timed out", "stopped after", "超时")):
-            strategy = "同类任务先检查执行时限，将耗时步骤拆分后分别验证；记录中的超时不能当作成功。"
-        elif any(term in lower for term in ("missing", "缺失", "filenotfound", "no such file")):
-            strategy = "同类任务先检查输入数据与依赖文件是否齐全，对缺失项明确处理后再执行。"
+        if lessons:
+            strategy = " ".join(advice for _, _, advice in lessons)
         elif trace.status == "failed":
             strategy = "同类任务先复现并检查本条证据中的失败，修复后重新验收；不能仅凭回复判定完成。"
         elif trace.status == "stopped":
@@ -60,10 +97,14 @@ def summarize_task(trace: TaskTrace, summarizer: Callable[[TaskTrace], str] | No
             strategy = "同类任务参考本条记录的处理结果，重新检查当前输入与验收条件；尚无证据证明特定做法普遍有效。"
     outcome = {"done": "Delivery confirmed", "failed": "Task failed",
                "stopped": "Task stopped", "replied": "Reply recorded; completion not independently verified"}[trace.status]
-    return {"title": trace.goal[:100], "task": trace.goal, "outcome": outcome,
+    title = trace.goal[:100]
+    if lessons:
+        title = f"[{'; '.join(label for label, _, _ in lessons)}] {trace.goal}"[:120]
+    tags = tuple(dict.fromkeys((*trace.tags, *(tag for _, tag, _ in lessons))))
+    return {"title": title, "task": trace.goal, "outcome": outcome,
             "next_time": strategy, "evidence": list(trace.evidence),
             "room_id": trace.room_id, "task_id": trace.task_id,
-            "tags": trace.tags, "topic": trace.topic}
+            "tags": tags, "topic": trace.topic}
 
 
 def update_memory(agent_id: str, trace: TaskTrace, *, event_id: str | None = None,

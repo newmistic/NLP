@@ -21,10 +21,12 @@ _lock = threading.RLock()  # Single process, concurrent worker threads.
 log = logging.getLogger(__name__)
 _ID = re.compile(r"mem_[0-9a-f]{24}\Z")
 _catalog_cache: OrderedDict[tuple[str, str], tuple[str, dict]] = OrderedDict()
+_STOP_WORDS = frozenset("a an and are as at be been by for from in is it of on or "
+                        "that the this to was were will with you your task please".split())
 
 
 def tokens(text: str) -> set[str]:
-    words = set(re.findall(r"[a-z0-9_]+", text.casefold()))
+    words = set(re.findall(r"[a-z0-9_]+", text.casefold())) - _STOP_WORDS
     for part in re.findall(r"[\u4e00-\u9fff]+", text):
         words.update(part[i:i + 2] for i in range(max(1, len(part) - 1)))
     return words
@@ -179,10 +181,13 @@ def search_memories(agent_id: str, query: str, limit: int = 3) -> list[dict]:
         candidates = []
         for row in _documents(agent_id):
             latest = row["revisions"][-1]
-            searchable = " ".join([latest["title"], latest["task"], *latest["tags"]])
-            score = (3 * len(terms & tokens(searchable))
-                     + len(terms & tokens(" ".join([latest["next_time"], *latest["evidence"]]))))
-            if terms and score == 0:
+            score = (6 * len(terms & tokens(latest["title"]))
+                     + 4 * len(terms & tokens(" ".join(latest["tags"])))
+                     + 2 * len(terms & tokens(latest["task"]))
+                     + len(terms & tokens(latest["next_time"])))
+            # Long scraped pages/tool logs are evidence, not a retrieval index:
+            # their incidental words must not displace a focused lesson.
+            if query.strip() and score == 0:
                 continue
             candidates.append({"id": row["id"], "title": latest["title"],
                                "ref": f"memory:{row['id']}", "score": score,

@@ -48,6 +48,20 @@ def test_relevance_in_chinese_and_english_not_recency():
     assert search_memories(AGENT, "CSV", 0) == []
 
 
+def test_long_unrelated_tool_output_does_not_pollute_retrieval():
+    relevant = save(title="CSV aggregation", task="Compute CSV mean")
+    save("scraped-page", title="Campus news", task="Verify campus news",
+         next_time="Check publication date", evidence=["CSV aggregation mean " * 2000])
+    assert [row["id"] for row in search_memories(AGENT, "CSV aggregation mean")] == [relevant["id"]]
+
+
+def test_generic_english_words_do_not_retrieve_unrelated_memories():
+    save(title="The campus announcement", task="Please verify the campus news")
+    assert search_memories(AGENT, "Please do the CSV task") == []
+    assert search_memories(AGENT, "the task") == []
+    assert search_memories(AGENT, "")
+
+
 def test_idempotency_revisions_and_rollback_material():
     first = save()
     assert save()["change"] == "unchanged"

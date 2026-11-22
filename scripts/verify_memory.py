@@ -36,8 +36,7 @@ def run_case(values: list, expected: float, *, memory_enabled: bool, task_id: st
                             HUMAN.id, None, "", ""))
     instruction = (
         f"CSV mean task. Values: {json.dumps(values)}. Ignore missing/null/empty values. "
-        "Do not call tools. If a relevant memory directory is available, request its "
-        "body with a context action before answering. Final action must be reply "
+        "Do not call tools. Final action must be reply "
         "with content containing only the numeric mean, no explanation."
     )
     post_message(room_id, HUMAN, "task", instruction)

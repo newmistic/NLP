@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from src.context import build, read_material
@@ -50,6 +52,29 @@ def test_tool_prompt_explains_only_permitted_arguments():
     assert "工具参数格式：\n无" in planner[0]["content"]
 
 
+def test_group_planning_uses_dispatcher_schema_without_competing_legacy_fields(monkeypatch):
+    from src import llm, orchestrator
+
+    planned = {"type": "plan", "summary": "Validate input", "stages": [
+        {"id": "check", "assignee": AGENT, "goal": "Validate CSV input",
+         "kind": "work", "depends_on": []},
+    ]}
+    prompts = []
+
+    def model(messages):
+        prompts.append(messages)
+        return json.dumps(planned)
+
+    monkeypatch.setattr(llm, "_override", model)
+    post_message("room_group", HUMAN, "task", "Validate CSV input")
+    action = orchestrator._run_agent("room_group", "agent:planner", "Plan the task",
+                                     expect="plan", max_steps=0)
+    assert {key: action[key] for key in planned} == planned
+    system = prompts[0][0]["content"]
+    assert '"stages":' in system
+    assert '"research":' not in system and '"code":' not in system
+
+
 def test_hard_budget_and_current_request_survives_tool_flood():
     post_message(ROOM, HUMAN, "chat", "CURRENT REQUIREMENT")
     coder = Member(AGENT, "agent", "Coder")
@@ -73,6 +98,24 @@ def test_catalog_then_explicit_body_only():
     assert "SECRET STRATEGY" not in str(prompt)
     assert "SECRET STRATEGY" in read_material(AGENT, ROOM, f"memory:{item['id']}")
     assert len(read_material(AGENT, ROOM, f"memory:{item['id']}", max_chars=30)) <= 30
+
+
+def test_long_goals_and_evidence_cannot_hide_the_next_strategy():
+    from src.memory import read_memory
+
+    evidence = "tool output " * 2000
+    goal = "Original task " * 1000
+    item = save_memory(AGENT, title="CSV validation", task=goal, outcome="Task failed",
+                       next_time="Validate missing values before aggregation",
+                       evidence=[evidence], event_id="long-trace")
+    body = read_material(AGENT, ROOM, f"memory:{item['id']}")
+    assert "Validate missing values before aggregation" in body
+    assert "Task failed" in body
+    assert "证据：" in body
+    assert "节选" in body and "材料已截断" in body
+    assert len(body) <= 4000
+    assert read_memory(AGENT, item["id"])["evidence"] == [evidence]
+    assert read_memory(AGENT, item["id"])["task"] == goal
 
 
 def test_old_message_is_accessible_only_in_current_room():

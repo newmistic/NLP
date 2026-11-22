@@ -45,7 +45,8 @@ NLP 期末项目。人下达任务后，几个分工不同的智能体可以私�
 │   ├── session.md               # 会话、消息、暂停和页面
 │   └── memory-evolution.md      # 上下文、记忆和经验更新
 ├── scripts/
-│   └── verify_memory.py         # 用真实模型抽查记忆读取
+│   ├── verify_memory.py         # 用真实模型抽查记忆读取
+│   └── verify_recovery.py       # 失败经验读取与真实工具执行联调
 └── tests/
     └── fixtures/                # 消息、任务、工具返回的示例
 ```

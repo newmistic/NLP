@@ -66,6 +66,36 @@ def test_summarizer_failure_falls_back_to_facts():
         update_memory("agent:planner", trace())
 
 
+@pytest.mark.parametrize("evidence,label,advice", [
+    ("LLMError: Model repeatedly returned malformed actions", "Action format", "一个合法 JSON"),
+    ("LLMError: The model returned empty content", "Empty response", "为空"),
+    ("search: No summary found", "Retrieval gap", "一手网址"),
+    ("fetch_url: Client Challenge JavaScript is disabled", "Source unavailable", "不能当作正文"),
+    ("run_tests: no tests ran; no collectors for index.html", "No executable tests", "不算通过"),
+    ("read_file: No such file: handoff/index.html", "Missing input", "当前角色"),
+])
+def test_failure_lessons_identify_observed_problem_without_losing_evidence(evidence, label, advice):
+    result = summarize_task(trace(goal="Repeat the report task", evidence=(evidence,)))
+    assert label in result["title"]
+    assert advice in result["next_time"]
+    assert result["evidence"] == [evidence]
+    assert result["outcome"] == "Task failed"
+
+
+def test_success_does_not_promote_recovered_tool_errors_to_failure_lessons():
+    result = summarize_task(trace("done", evidence=("search: No summary found", "run_tests: 5 passed")))
+    assert "Retrieval gap" not in result["title"]
+    assert "retrieval-gap" not in result["tags"]
+    assert result["outcome"] == "Delivery confirmed"
+
+
+def test_custom_strategy_is_retained_and_failure_tags_preserve_callers_tags():
+    result = summarize_task(trace(evidence=("search: No summary found",),
+                                  next_time="Use the project source catalogue", tags=("report",)))
+    assert result["next_time"] == "Use the project source catalogue"
+    assert result["tags"] == ("report", "retrieval-gap")
+
+
 def test_private_episode_records_only_current_agent_and_current_request():
     post_message(ROOM, HUMAN, "chat", "OLD TASK")
     post_message(ROOM, CODER, "chat", "old output")

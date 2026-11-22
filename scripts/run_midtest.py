@@ -23,6 +23,8 @@ from src.models import CONTENT_LIMIT, Member, Message
 from src.sandbox import set_agent_root
 from src.scenario_skills import SkillCatalog, SkillConfigError
 from src.session import api, store
+from src.memory import memory_changes
+from scripts.memory_trace import access_summary, trace_memory_access
 
 
 @dataclass(frozen=True)
@@ -297,6 +299,8 @@ def run_scenario(scenario: Scenario, run_root: Path, human: Member, *, credentia
     tasks: list[dict] = []
     shown = 0
     for index, task in enumerate(scenario.tasks, start=1):
+        before = {(agent.id, row["id"], row["version"]) for agent in scenario.agents
+                  for row in memory_changes(agent.id)}
         print(f"\n{task.title}")
         request = api.post_message(room.id, human, "task", task.text)
         try:
@@ -310,6 +314,14 @@ def run_scenario(scenario: Scenario, run_root: Path, human: Member, *, credentia
                 shown = _show_messages(room.id, shown, credential)
         finally:
             tasks.append(_task_evidence(run_root, scenario, index, request, credential))
+            tasks[-1]["memory_changes"] = [
+                {"agent_id": agent.id, **row} for agent in scenario.agents
+                for row in memory_changes(agent.id)
+                if (agent.id, row["id"], row["version"]) not in before
+            ]
+            tasks[-1]["memory_access"] = access_summary(
+                run_root / "memory_access.jsonl", room.id, request.id,
+            )
             dialogue = [message.to_dict() for message in api.list_messages(room.id)]
             for message in dialogue:
                 message["content"] = _redact(message["content"], credential)
@@ -354,8 +366,9 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     try:
         human = Member(api.DEFAULT_HUMAN_ID, "human", "Midtest requester")
-        for scenario in scenarios:
-            results.extend(run_scenario(scenario, run_root, human, credential=credential))
+        with trace_memory_access(run_root / "memory_access.jsonl"):
+            for scenario in scenarios:
+                results.extend(run_scenario(scenario, run_root, human, credential=credential))
     except (EOFError, KeyboardInterrupt):
         print("Stopped awaiting human input. The partial dialogue is in the run directory.")
         return 1
