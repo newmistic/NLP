@@ -122,7 +122,7 @@ def _software_plan(summary, implement, verify, release):
     # List release first to demonstrate that dependencies, not declaration
     # order or a fixed order of roles, determine when each stage may start.
     return {"type": "plan", "summary": summary, "skill": "software_delivery", "stages": [
-        _stage("release", "release", release, "implementation", "qa"),
+        _stage("release", "release", release, "qa"),
         _stage("qa", "qa", verify, "implementation", kind="review", revises="implementation"),
         _stage("implementation", "dev", implement),
     ]}
@@ -179,13 +179,26 @@ def test_software_team_runs_qa_then_releases_and_extends_its_own_records(runtime
         assert "1 passed" in messages[-1]["content"]
         return _review(True, "QA independently checked booking and cancellation")
 
+    old_file = workspace("agent:release") / "handoff" / "old" / "previous-booking.py"
+    old_file.parent.mkdir(parents=True)
+    old_file.write_text("# Earlier delivery\n", encoding="utf-8")
+
     def release_booking(messages):
-        assert "QA independently checked booking and cancellation" in messages[-1]["content"]
+        release_root = workspace("agent:release")
+        release_test, = (release_root / "handoff").rglob("test_booking.py")
+        qa_test, = (workspace("agent:qa") / "handoff").rglob("test_booking.py")
+        assert release_test.read_bytes() == qa_test.read_bytes()
+        assert (release_test.parent / "booking.py").read_bytes() == (qa_test.parent / "booking.py").read_bytes()
+        prompt = messages[-1]["content"]
+        assert "QA independently checked booking and cancellation" in prompt
+        assert release_test.relative_to(release_root).as_posix() in prompt
+        assert (release_test.parent / "bookings.json").is_file()
+        assert "previous-booking.py" not in prompt
         return _tool("write_file", path="release-notes.md",
                      content="Version 1: run booking.py and retain bookings.json. QA checked cancellation.\n")
 
     provider.queue("qa", check_booking, approve_booking)
-    provider.queue("release", release_booking,
+    provider.queue("release", _tool("list_files"), _tool("list_files"), _tool("list_files"), release_booking,
                    _reply("Version 1 delivered. Run booking.py and preserve bookings.json for subsequent work."))
     first_request = _send(room_id, human, "Build a meeting-room system with availability, booking, and cancellation.")
     assert _pause(room_id).pending_action["action"] == "deliver"
@@ -306,7 +319,7 @@ def test_software_roles_cannot_use_tools_outside_their_grants(runtime):
     assert "run_tests" not in load_profile("agent:dev").tools
     provider.queue("lead", _software_plan("Compile the requested system", "Build it", "Verify it", "Publish it"))
     provider.queue("dev", _tool("run_tests", path="main.py"),
-                   _reply("The system is finished."))
+                   _reply("The system is finished."), _reply("I did not write a file."))
     provider.queue("qa", _review(True, "The model claims it passes"))
     provider.queue("release", _reply("The model claims it shipped"))
     _send(SOFTWARE_ROOM, human, "Build a booking system and deliver runnable software.")

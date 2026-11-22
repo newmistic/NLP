@@ -92,7 +92,7 @@ def test_qa_checklist_file_alone_cannot_pass_the_implementation_gate(runtime):
     provider.queue("reviewer", {"type": "tool", "name": "run_python",
                                "args": {"code": "from pathlib import Path\nPath('qa_checks.py').write_text('# checks')"}},
                    {"type": "reply", "content": QA_CHECKLIST}, REVIEW)
-    provider.queue("coder", REPLY)
+    provider.queue("coder", REPLY, REPLY)
     send(human, "/plan --qa=early Create and verify a runnable implementation")
 
     assert (workspace("agent:reviewer") / "qa_checks.py").is_file()

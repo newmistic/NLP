@@ -16,21 +16,27 @@ from typing import Any
 from src.sandbox import SandboxError, resolve, workspace
 
 GATED = {"delete_file", "git_push"}
+READ_FILE_LIMIT = 4000
 
 # 课程约束 2.4：文档产出只用纯文本格式，不解析也不生成专有格式。
 BLOCKED_EXTENSIONS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
+_TEXT_ARGUMENTS = {
+    "write_file": ("path", "content"),
+    "append_file": ("path", "content"),
+    "edit_file": ("path", "old", "new"),
+}
 
 TOOL_USAGE = {
     "search": '{"query":"搜索关键词"}',
     "fetch_url": '{"url":"http(s) 地址"}',
-    "read_file": '{"path":"工作区相对路径"}',
+    "read_file": '{"path":"工作区相对路径","offset":0,"limit":4000}，offset 为可选字符偏移，limit 为可选字符数',
     "write_file": '{"path":"工作区相对路径","content":"完整文件内容"}',
     "append_file": '{"path":"工作区相对路径","content":"追加内容"}',
     "edit_file": '{"path":"工作区相对路径","old":"必须精确匹配的原文，必填且不能为空","new":"替换后的文本"}',
     "list_files": "{}",
     "delete_file": '{"path":"工作区相对路径"}',
-    "run_python": '{"code":"要执行的 Python 代码"} 或 {"path":"要执行的 Python 文件"}',
-    "run_tests": '{"path":"可选，测试文件或目录"}',
+    "run_python": '{"code":"要执行的 Python 代码"} 或 {"path":"要执行的 Python 文件"}。需启动子 Python 进程时，使用 sys.executable。',
+    "run_tests": '{"path":"工作区内的测试文件或目录","cwd":"可选，项目在工作区内的目录"}',
     "git_commit": '{"message":"提交说明"}',
     "git_push": "{}",
 }
@@ -51,24 +57,26 @@ class ExecutionResult:
 def run(agent_id: str, name: str, args: dict[str, Any], approved: bool = False) -> str:
     if name in GATED and not approved:
         return "Needs permission"
+    if name in _TEXT_ARGUMENTS:
+        for argument in _TEXT_ARGUMENTS[name]:
+            if not isinstance(args.get(argument), str):
+                return f"{name} requires a string '{argument}' argument"
+        if not args["path"].strip():
+            return f"{name} requires a non-empty 'path' argument"
     try:
         if name == "search":
             return _search(str(args.get("query", "")))
         if name == "fetch_url":
             return _fetch(str(args.get("url", "")))
         if name == "read_file":
-            return _read(agent_id, str(args.get("path", "")))
+            return _read(agent_id, str(args.get("path", "")), args.get("offset", 0),
+                         args.get("limit", READ_FILE_LIMIT))
         if name == "write_file":
-            return _write(agent_id, str(args.get("path", "")), str(args.get("content", "")))
+            return _write(agent_id, args["path"], args["content"])
         if name == "append_file":
-            return _append(agent_id, str(args.get("path", "")), str(args.get("content", "")))
+            return _append(agent_id, args["path"], args["content"])
         if name == "edit_file":
-            return _edit(
-                agent_id,
-                str(args.get("path", "")),
-                str(args.get("old", "")),
-                str(args.get("new", "")),
-            )
+            return _edit(agent_id, args["path"], args["old"], args["new"])
         if name == "list_files":
             return _list(agent_id)
         if name == "delete_file":
@@ -91,7 +99,7 @@ def run_execution(agent_id: str, name: str, args: dict[str, Any]) -> ExecutionRe
         if name == "run_python":
             return _python(agent_id, args)
         if name == "run_tests":
-            return _tests(agent_id, str(args.get("path", "")))
+            return _tests(agent_id, str(args.get("path", "")), paths=args.get("paths"), cwd=args.get("cwd"))
     except SandboxError as exc:
         return ExecutionResult(False, None, str(exc), "failed")
     except subprocess.TimeoutExpired:
@@ -145,11 +153,25 @@ def _format_error(path: str) -> str | None:
     return None
 
 
-def _read(agent_id: str, path: str) -> str:
+def _read(agent_id: str, path: str, offset: int, limit: int) -> str:
     target = resolve(agent_id, path)
     if not target.exists() or not target.is_file():
         return f"No such file: {path}"
-    return target.read_text(encoding="utf-8", errors="replace")[:4000]
+    if type(offset) is not int or offset < 0:
+        return "read_file offset must be a non-negative integer"
+    if type(limit) is not int or not 1 <= limit <= READ_FILE_LIMIT:
+        return f"read_file limit must be an integer from 1 to {READ_FILE_LIMIT}"
+    with target.open(encoding="utf-8", errors="replace") as handle:
+        remaining = offset
+        while remaining:
+            chunk = handle.read(min(remaining, READ_FILE_LIMIT))
+            if not chunk:
+                return f"read_file offset {offset} is past the end of {path}"
+            remaining -= len(chunk)
+        text = handle.read(limit + 1)
+    if len(text) > limit:
+        return f"[Partial file. Continue with read_file offset={offset + limit}.]\n{text[:limit]}"
+    return text
 
 
 def _write(agent_id: str, path: str, content: str) -> str:
@@ -232,11 +254,18 @@ def _python(agent_id: str, args: dict[str, Any]) -> ExecutionResult:
                            "passed" if result.returncode == 0 else "failed")
 
 
-def _tests(agent_id: str, path: str) -> ExecutionResult:
-    root = workspace(agent_id)
-    command = [sys.executable, "-m", "pytest", "-q"]
-    if path.strip():
-        command.append(str(resolve(agent_id, path)))
+def _tests(agent_id: str, path: str, *, paths: Any = None, cwd: Any = None) -> ExecutionResult:
+    if paths is not None and (path.strip() or not isinstance(paths, list) or not paths
+                              or any(not isinstance(item, str) or not item.strip() for item in paths)):
+        return ExecutionResult(False, None, "run_tests requires either a path or a list of paths", "failed")
+    if cwd is not None and (not isinstance(cwd, str) or not cwd.strip()):
+        return ExecutionResult(False, None, "run_tests requires a workspace directory for cwd", "failed")
+    root = workspace(agent_id) if cwd is None else resolve(agent_id, cwd)
+    if not root.is_dir():
+        return ExecutionResult(False, None, "run_tests cwd is not a directory", "failed")
+    command = [sys.executable, "-m", "pytest", "-q", "--tb=short"]
+    targets = paths if paths is not None else [path] if path.strip() else []
+    command.extend(str(resolve(agent_id, target)) for target in targets)
     try:
         result = subprocess.run(
             command,
@@ -250,8 +279,9 @@ def _tests(agent_id: str, path: str) -> ExecutionResult:
         return ExecutionResult(False, None, "pytest is not installed", "failed")
     except subprocess.TimeoutExpired:
         return ExecutionResult(False, None, "Tests stopped after 60 seconds", "timeout")
-    output = (result.stdout + result.stderr).strip()
-    output = (output or "Tests finished with no output")[:2000]
+    output = (result.stdout + result.stderr).strip() or "Tests finished with no output"
+    if len(output) > 2000:
+        output = f"{output[:450]}\n[Earlier test output shortened]\n{output[-1500:]}"
     if result.returncode == 5:
         return ExecutionResult(False, 5, output, "no_tests")
     return ExecutionResult(result.returncode == 0, result.returncode, output,

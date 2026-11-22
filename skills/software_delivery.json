@@ -7,14 +7,14 @@
   "coordinator": "lead",
   "artifact_kind": "software_code",
   "instructions": {
-    "lead": "Clarify requirements and acceptance cases. Coordinate implementation, independent verification, and delivery as needed. Use earlier approved work and inputs when the request builds on them.",
-    "dev": "Implement the requested behavior using the agreed interfaces, inputs, and constraints. Cover relevant error cases and preserve existing behavior outside the requested changes.",
-    "qa": "Verify the actual deliverable against the request using authorized methods. Exercise relevant success and failure cases and report the observed evidence and limitations.",
-    "release": "Summarize the verified release and provide accurate deliverable paths and usage instructions. State any incomplete checks."
+    "lead": "In the developer stage, name the core module, entry point, runnable tests and usage guide. Specify the shared interface, including the key callable signatures and input format, so the implementation, entry point and tests agree. Keep the file set small and use the entry point to demonstrate the workflow when it suffices. Put end-to-end checks in the handed-off suite. Assign a fresh directory for new projects. For extensions, reuse the last approved code and data and verify compatibility. When a report needs events the current program discards, plan to record future events and upgrade existing data compatibly.",
+    "dev": "Start with the smallest working core using the agreed interface. Use the actual module, signatures and data format from that core when writing callers, demos and tests. Run the first useful checks with run_tests as soon as they are runnable. Finish any required usage guide using the actual entry point and arguments. Keep test data in a temporary store. On failure, repair the affected files using the recorded result and rerun while preserving behavior, coverage and data compatibility. For reports, persist source events and timestamps, explain unavailable history, and hand off changed storage code.",
+    "qa": "Use the current handoff paths provided for this review. Run the supplied suite to check the actual implementation and the behaviors affected by the change. For reports, verify that the delivered checks create records, reopen the resulting store, and check the reported values. Report the test path and observed output, then return the final review with any incomplete checks.",
+    "release": "Give verified file paths and runnable setup, launch, and test commands, including required arguments. Distinguish verified behavior from known limitations."
   },
   "acceptance_criteria": [
     "Deliver runnable implementation files that address the requested behavior and explain how to use them.",
     "When extending a prior delivery, use the relevant approved code and data and preserve their required behavior.",
-    "Record actual verification, limitations, and the outputs approved for delivery."
+    "Record actual verification, limitations, and the outputs approved for delivery. For reports, verify metrics against persisted records and explain any gaps in historical coverage."
   ]
 }

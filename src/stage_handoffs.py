@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import ntpath
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from src.models import Task
 
@@ -145,6 +147,21 @@ def _consumer_path(agent_id: str, path: str, body: bytes, folder: str, same_acto
     return relative
 
 
+@contextmanager
+def stage_test_snapshot(agent_id: str, artifacts: list[dict]) -> Iterator[str]:
+    """Materialize the captured version for a test run without writing into the deliverable."""
+    parent = _workspace_path(agent_id, "handoff")
+    parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="developer-tests-", dir=parent) as temporary:
+        folder = f"handoff/{Path(temporary).name}"
+        for path, entry in _producer_files(agent_id, artifacts):
+            body = _body(entry)
+            if body is None:
+                raise OSError(f"Cannot verify the captured contents of {path}")
+            _consumer_path(agent_id, path, body, folder, same_actor=False)
+        yield folder
+
+
 def _excerpt(value: str | None, limit: int) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ""
 
@@ -157,7 +174,10 @@ def _bounded(lines: list[str]) -> str:
     return result[:MAX_CONTEXT_LENGTH - len(omitted)].rsplit("\n", 1)[0] + omitted
 
 
-def _received_files(room_id: str, task: Task, upstream: Task, records: list[dict]) -> list[str]:
+def _received_files(
+    room_id: str, task: Task, upstream: Task, records: list[dict],
+    *, received_paths: set[str] | None = None,
+) -> list[str]:
     from src.sandbox import SandboxError
 
     files = list(_producer_files(upstream.assignee, records))
@@ -180,6 +200,8 @@ def _received_files(room_id: str, task: Task, upstream: Task, records: list[dict
         except (OSError, SandboxError):
             lines.append(f"- {path} — Snapshot could not be copied into this workspace")
             continue
+        if received_paths is not None:
+            received_paths.add(available)
         lines.append(f"- {path} — Consumer workspace path: {available}")
     return lines
 
@@ -189,6 +211,7 @@ def prepare_stage_inputs(
     task: Task,
     prerequisites: tuple[Task, ...],
     artifacts: dict[str, list[dict]],
+    *, received_paths: set[str] | None = None,
 ) -> str:
     """Give the receiver the results of completed explicit dependencies."""
     from src.session import api
@@ -205,7 +228,8 @@ def prepare_stage_inputs(
             continue
         lines.extend((f"Dependency {upstream.id} ({upstream.assignee}): {_excerpt(upstream.goal, 360)}",
                       f"Result: {_excerpt(upstream.result, 600)}"))
-        lines.extend(_received_files(room_id, task, upstream, artifacts.get(upstream.id, [])))
+        lines.extend(_received_files(room_id, task, upstream, artifacts.get(upstream.id, []),
+                                     received_paths=received_paths))
     return _bounded(lines)
 
 
@@ -324,6 +348,13 @@ def delivery_manifest(room_id: str, parent_id: str) -> dict | None:
     return {"parent_id": parent_id, "created_at": parent.created_at, "artifacts": approved}
 
 
+def previous_delivery_manifest(room_id: str, current_parent_id: str) -> dict | None:
+    previous = _read_json(_delivery_path(room_id), MAX_ARTIFACT_BYTES).get("parent_id")
+    if not isinstance(previous, str) or previous == current_parent_id:
+        return None
+    return delivery_manifest(room_id, previous)
+
+
 def prepare_previous_delivery_inputs(room_id: str, task: Task) -> str:
     """Materialize only the previous approved delivery when a stage requests it."""
     from src.session import api
@@ -334,14 +365,11 @@ def prepare_previous_delivery_inputs(room_id: str, task: Task) -> str:
     consumer = room.member_by_id(task.assignee)
     if consumer is None or consumer.kind != "agent":
         return ""
-    previous = _read_json(_delivery_path(room_id), MAX_ARTIFACT_BYTES).get("parent_id")
-    if not isinstance(previous, str) or previous == task.parent_id:
-        return "Previous delivery artifacts are unavailable in this room."
-    manifest = delivery_manifest(room_id, previous)
+    manifest = previous_delivery_manifest(room_id, task.parent_id)
     if manifest is None:
         return "Previous delivery artifacts are unavailable in this room."
     tasks = {item.id: item for item in api.list_tasks(room_id)}
-    lines = [f"Explicit carryover from approved delivery {previous}:"]
+    lines = [f"Explicit carryover from approved delivery {manifest['parent_id']}:"]
     for task_id, records in manifest["artifacts"].items():
         source = tasks.get(task_id)
         if source is not None:
