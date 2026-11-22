@@ -508,6 +508,50 @@ class TaskDispatcher:
                     self.api.upsert_task(other)
             return self.snapshot()
 
+    def continue_with(self, instruction: str, assignee: str, reviewer: str | None) -> TaskGroup:
+        """Add a follow-up to the open plan. The same parent task stays running."""
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            if group.legacy or group.parent.status != "running":
+                raise DispatchError("Only an active plan can continue")
+            instruction = _require_text(instruction, "Follow-up")
+            for task in group.children:
+                if task.status == "blocked":
+                    task.status = "failed"
+                    task.result = task.result or "Left unfinished"
+                    self.api.upsert_task(task)
+            group = self.snapshot()
+            done = [stage for task, stage in zip(group.children, group.stages) if task.status == "done"]
+            depends = (done[-1].id,) if done else ()
+            work_id = f"follow{uuid.uuid4().hex[:8]}"
+            added = [Stage(work_id, assignee, instruction, depends, "work")]
+            if reviewer and reviewer != assignee:
+                review_id = f"check{uuid.uuid4().hex[:8]}"
+                added.append(Stage(
+                    review_id, reviewer, f"Check this follow-up and say whether it passes.\n{instruction}",
+                    (work_id,), "review", work_id,
+                ))
+            room = self.api.get_room(self.room_id)
+            children = list(group.children)
+            stages = list(group.stages)
+            sender = room.member_by_id(group.parent.assignee)
+            for stage in added:
+                task = self.api.upsert_task(self._new_task(
+                    stage.goal, stage.assignee, group.parent.assignee, group.parent.id, "pending", False,
+                ))
+                children.append(task)
+                stages.append(stage)
+                member = room.member_by_id(stage.assignee)
+                self.api.post_message(
+                    self.room_id, sender, "delegation", f"{member.name}: {task.goal}", task_id=task.id,
+                )
+            self._store_graph(
+                group.parent, tuple(children), tuple(stages),
+                qa_eligible=group.qa_eligible, qa_precheck_id=group.qa_precheck_stage_id,
+            )
+            return self.snapshot()
+
     def decline_delivery(self) -> Task:
         with self._lock:
             self._writable_room()

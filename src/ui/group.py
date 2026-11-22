@@ -24,15 +24,32 @@ def _assignee(value: str | None) -> str:
     return value
 
 
+def _row(task: Task) -> str:
+    status = STATUS_LABELS.get(task.status, task.status)
+    title = html.escape(task.title)
+    assignee = html.escape(_assignee(task.assignee))
+    return (
+        f'<div class="task"><b>{html.escape(status)}</b>'
+        f'<span class="task-title">{title}</span><span>{assignee}</span></div>'
+    )
+
+
 def tasks_html(tasks: list[Task]) -> str:
     if not tasks:
         return ""
-    rows = []
-    for task in tasks:
-        status = STATUS_LABELS.get(task.status, task.status)
-        title = html.escape(task.title)
-        assignee = html.escape(_assignee(task.assignee))
-        rows.append(
-            f'<div class="task"><b>{html.escape(status)}</b><span>{title}</span><span>{assignee}</span></div>'
-        )
-    return f'<div class="tasks">{"".join(rows)}</div>'
+    current = next((task for task in tasks if task.status == "running"), None)
+    if current is None:
+        current = next((task for task in tasks if task.status == "blocked"), None)
+    if current is None:
+        current = tasks[-1]
+    rest = [task for task in tasks if task.id != current.id]
+    if not rest:
+        return f'<div class="tasks">{_row(current)}</div>'
+    label = "1 earlier step" if len(rest) == 1 else f"{len(rest)} earlier steps"
+    folded = "".join(_row(task) for task in rest)
+    return (
+        '<div class="tasks">'
+        f'{_row(current)}'
+        f'<details class="task-fold" data-fold="tasks"><summary>{label}</summary>{folded}</details>'
+        "</div>"
+    )

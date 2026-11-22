@@ -153,14 +153,36 @@ def _format_error(path: str) -> str | None:
     return None
 
 
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _read(agent_id: str, path: str, offset: int, limit: int) -> str:
     target = resolve(agent_id, path)
     if not target.exists() or not target.is_file():
         return f"No such file: {path}"
-    if type(offset) is not int or offset < 0:
+    offset_n = 0 if offset is None else _as_int(offset)
+    if offset_n is None or offset_n < 0:
         return "read_file offset must be a non-negative integer"
-    if type(limit) is not int or not 1 <= limit <= READ_FILE_LIMIT:
-        return f"read_file limit must be an integer from 1 to {READ_FILE_LIMIT}"
+    if limit is None:
+        limit_n = READ_FILE_LIMIT
+    else:
+        limit_n = _as_int(limit)
+        if limit_n is None or limit_n < 1:
+            return f"read_file limit must be an integer from 1 to {READ_FILE_LIMIT}"
+        limit_n = min(limit_n, READ_FILE_LIMIT)
+    offset, limit = offset_n, limit_n
     with target.open(encoding="utf-8", errors="replace") as handle:
         remaining = offset
         while remaining:

@@ -156,7 +156,7 @@ body {
 
 .block-container {
   position: relative !important;
-  max-width: 760px !important;
+  max-width: 1080px !important;
   width: 100% !important;
   height: calc(100vh - 96px) !important;
   margin-left: auto !important;
@@ -463,16 +463,38 @@ summary:focus-visible,
   outline-offset: 2px;
 }
 
+.chat-wrap {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 276px);
+  max-height: calc(100vh - 276px);
+}
+
+.chat-wrap > .tasks {
+  flex: none;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin-bottom: 8px;
+}
+
+.chat-wrap > .chat-scroll {
+  flex: 1 1 auto;
+  height: auto;
+  max-height: none;
+  min-height: 0;
+}
+
 .chat-scroll {
-  height: calc(100vh - 292px);
-  max-height: calc(100vh - 292px);
+  height: calc(100vh - 276px);
+  max-height: calc(100vh - 276px);
   overflow-x: hidden;
   overflow-y: auto;
   background: rgba(247, 249, 252, 0.94);
   border: 1px solid var(--line);
   border-radius: var(--radius-surface);
   box-sizing: border-box;
-  padding: var(--space-3) var(--space-3) 36px;
+  padding: var(--space-3) var(--space-3) 56px;
 }
 
 .history {
@@ -574,6 +596,73 @@ summary:focus-visible,
   align-items: flex-end;
 }
 
+.msg.mine .who {
+  color: #3d5a80;
+}
+
+.msg.system {
+  align-items: center;
+}
+
+.sys-fold {
+  width: min(100%, 720px);
+  margin: 8px auto;
+}
+
+.sys-fold > summary {
+  cursor: pointer;
+  list-style: none;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  user-select: none;
+}
+
+.sys-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.sys-fold > summary::before {
+  content: "▸ ";
+}
+
+.sys-fold[open] > summary::before {
+  content: "▾ ";
+}
+
+.sys-fold .msg.system {
+  align-items: stretch;
+  margin: 6px 0;
+}
+
+.sys-fold .system-line {
+  justify-content: flex-start;
+  max-width: 100%;
+  text-align: left;
+}
+
+.system-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 88%;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.system-line b {
+  color: var(--action);
+  font-weight: 650;
+}
+
+.system-who {
+  color: var(--ink);
+}
+
 .msg-meta {
   display: flex;
   align-items: center;
@@ -581,15 +670,24 @@ summary:focus-visible,
   margin-bottom: var(--space-1);
 }
 
-.dot {
-  width: 22px;
-  height: 22px;
+.msg-face {
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
-  color: #ffffff;
-  font-size: 11px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  overflow: hidden;
+  display: block;
+  flex: none;
+  background: transparent;
+  pointer-events: none;
+}
+
+.msg-face object,
+.msg-face img {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  display: block;
+  pointer-events: none;
 }
 
 .who {
@@ -712,9 +810,29 @@ button[data-testid="stChatInputSubmitButton"].pause-submit::after {
   display: flex;
   gap: var(--space-1);
   align-items: baseline;
-  margin: 4px 0;
+  margin: 2px 0;
   color: var(--ink);
   font-size: 13px;
+  min-width: 0;
+}
+
+.task-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.task-fold > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.task-fold > summary::-webkit-details-marker {
+  display: none;
 }
 
 .task b {
@@ -724,15 +842,17 @@ button[data-testid="stChatInputSubmitButton"].pause-submit::after {
 
 [data-testid="stBottom"],
 [data-testid="stBottom"] > div {
-  background: transparent !important;
+  background: var(--bg) !important;
   border: none !important;
   box-shadow: none !important;
+  padding-bottom: 0 !important;
+  margin-bottom: 0 !important;
 }
 
 [data-testid="stChatInput"] {
-  max-width: 760px !important;
+  max-width: 1080px !important;
   width: calc(100% - 32px) !important;
-  margin: 0 auto var(--space-3) !important;
+  margin: 0 auto 0 !important;
   background: #ffffff !important;
   border: 1px solid var(--line) !important;
   border-radius: var(--radius-control) !important;

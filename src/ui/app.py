@@ -210,6 +210,73 @@ def _type_chat(_room_id: str) -> None:
             window.__chatTyper = 0;
           }}
           step();
+          function restoreFolds() {{
+            document.querySelectorAll("details.sys-fold, details.task-fold").forEach((node) => {{
+              const id = node.dataset.fold;
+              if (!id) return;
+              let saved = "";
+              try {{ saved = sessionStorage.getItem("fold:" + id) || ""; }} catch (error) {{ saved = ""; }}
+              if (saved === "1") node.open = true;
+              if (node.dataset.bound) return;
+              node.dataset.bound = "1";
+              node.addEventListener("toggle", () => {{
+                try {{ sessionStorage.setItem("fold:" + id, node.open ? "1" : "0"); }} catch (error) {{}}
+                if (!node.open) return;
+                const log = node.closest(".chat-scroll");
+                const wrap = node.closest(".chat-wrap");
+                const room = wrap && wrap.dataset.room ? wrap.dataset.room : "chat";
+                if (!log) return;
+                try {{
+                  sessionStorage.setItem("chat-scroll:" + room, String(log.scrollTop));
+                  sessionStorage.setItem("chat-bottom:" + room, "0");
+                }} catch (error) {{}}
+              }});
+            }});
+          }}
+          function pinChat() {{
+            restoreFolds();
+            document.querySelectorAll(".chat-wrap .chat-scroll").forEach((log) => {{
+              const wrap = log.closest(".chat-wrap");
+              const room = wrap && wrap.dataset.room ? wrap.dataset.room : "chat";
+              const count = String(log.querySelectorAll(".msg").length);
+              if (!log.dataset.scrollBound) {{
+                log.dataset.scrollBound = "1";
+                log.addEventListener("scroll", () => {{
+                  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+                  try {{
+                    sessionStorage.setItem("chat-scroll:" + room, String(log.scrollTop));
+                    if (!log.querySelector("details.sys-fold[open]")) {{
+                      sessionStorage.setItem("chat-bottom:" + room, atBottom ? "1" : "0");
+                    }}
+                  }} catch (error) {{}}
+                }});
+              }}
+              if (log.dataset.seen === count) return;
+              log.dataset.seen = count;
+              const reading = log.querySelector("details.sys-fold[open]");
+              let stick = true;
+              let saved = 0;
+              try {{
+                stick = sessionStorage.getItem("chat-bottom:" + room) !== "0";
+                saved = Number(sessionStorage.getItem("chat-scroll:" + room) || "0");
+              }} catch (error) {{
+                stick = true;
+              }}
+              if (!reading && stick) {{
+                log.scrollTop = log.scrollHeight;
+                return;
+              }}
+              if (saved) log.scrollTop = saved;
+            }});
+          }}
+          pinChat();
+          requestAnimationFrame(pinChat);
+          setTimeout(pinChat, 60);
+          setTimeout(pinChat, 240);
+          if (!window.__chatPin) {{
+            window.__chatPin = new MutationObserver(pinChat);
+            window.__chatPin.observe(document.body, {{childList: true, subtree: true}});
+          }}
           function armPause() {{
             const live = document.querySelector('.chat-wrap[data-live="1"]');
             const send = document.querySelector('[data-testid="stChatInputSubmitButton"]');
@@ -311,19 +378,6 @@ def _install_nav() -> None:
     )
 
 
-def _follow_chat() -> None:
-    st.html(
-        """
-        <script>
-        const log = document.querySelector(".chat-scroll");
-        if (log) log.scrollTop = log.scrollHeight;
-        </script>
-        """,
-        unsafe_allow_javascript=True,
-        width="content",
-    )
-
-
 def _render_transcript(room_id: str) -> None:
     room = get_room(room_id)
     show_history = _param("panel") == "history"
@@ -335,12 +389,12 @@ def _render_transcript(room_id: str) -> None:
     parts: list[str] = [
         (
             f'<div class="chat-wrap" data-live="{live}" data-replay="{replay}" '
-            f'data-room="{html.escape(room.id, quote=True)}"><div class="chat-scroll">'
+            f'data-room="{html.escape(room.id, quote=True)}">'
         )
     ]
     if show_history:
         history = list_history(room.id)
-        parts.append('<div class="history">')
+        parts.append('<div class="chat-scroll"><div class="history">')
         if not history:
             parts.append('<div class="history-empty">No earlier chats</div>')
         for item in history:
@@ -351,6 +405,7 @@ def _render_transcript(room_id: str) -> None:
         return
     if room.kind == "group":
         parts.append(tasks_html(list_tasks(room.id)))
+    parts.append('<div class="chat-scroll">')
     parts.append(messages_html(list_messages(room.id)))
     if is_running:
         parts.append(
@@ -363,8 +418,6 @@ def _render_transcript(room_id: str) -> None:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
     _type_chat(room.id)
-    if is_running:
-        _follow_chat()
 
 
 def _watch_turn(room_id: str) -> None:

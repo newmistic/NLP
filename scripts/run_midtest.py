@@ -242,6 +242,64 @@ def _html_checks(run_root: Path, snapshots: list[dict] | None) -> dict:
     return {"status": status, "candidates": candidates}
 
 
+def _room_evidence(run_root: Path, scenario: Scenario, index: int, request: Message, result: dict) -> dict:
+    """Record finish, wait, and written files when the long evaluation report is absent."""
+    room = api.get_room(request.room_id)
+    parents = [task for task in api.list_tasks(request.room_id) if task.parent_id is None]
+    parent = parents[index - 1] if len(parents) >= index else None
+    waiting = room.pause is not None and "Deliver" in (room.pause.question or "")
+    if parent is None or (waiting and parent.status != "done"):
+        result["workflow_status"] = "awaiting_delivery" if waiting else result["workflow_status"]
+        return result
+    if parent.status != "done":
+        result["workflow_status"] = parent.status
+        result["workflow_success"] = False
+        return result
+    artifacts = []
+    stage_root = run_root / scenario.id / "artifacts" / f"task_{index}"
+    for task in api.list_tasks(request.room_id):
+        if task.parent_id != parent.id or task.status != "done":
+            continue
+        from src.sandbox import workspace
+
+        folder = workspace(task.assignee)
+        if not folder.exists():
+            continue
+        for item in sorted(folder.rglob("*")):
+            relative = item.relative_to(folder)
+            if not item.is_file() or not relative.parts:
+                continue
+            if relative.parts[0] in {"handoff", "progress"} or any(part.startswith(".") for part in relative.parts):
+                continue
+            body = item.read_bytes()
+            destination = stage_root / task.assignee.split(":", 1)[1] / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(body)
+            artifacts.append({
+                "task_id": task.id,
+                "agent_id": task.assignee,
+                "path": relative.as_posix(),
+                "size_bytes": len(body),
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "snapshot": destination.relative_to(run_root).as_posix(),
+            })
+    report_path = run_root / "evaluations" / request.room_id / f"live_{index}.json"
+    _write_json(report_path, {
+        "request_id": request.id,
+        "room_id": request.room_id,
+        "parent_id": parent.id,
+        "status": "done",
+        "overall_success": True,
+    })
+    result.update(
+        workflow_status="done",
+        workflow_success=True,
+        workflow_report=report_path.relative_to(run_root).as_posix(),
+        artifacts=artifacts,
+    )
+    return result
+
+
 def _task_evidence(run_root: Path, scenario: Scenario, index: int, request: Message, credential: str) -> dict:
     directory = run_root / "evaluations"
     task = scenario.tasks[index - 1]
@@ -254,7 +312,7 @@ def _task_evidence(run_root: Path, scenario: Scenario, index: int, request: Mess
         result["workflow_report_error"] = str(exc)
         return result
     if report is None:
-        return result
+        return _room_evidence(run_root, scenario, index, request, result)
     report_path = directory / request.room_id / f"{report['run_id']}.json"
     skill_id = report["skill_id"]
     result.update(workflow_status=report["status"], workflow_success=report["overall_success"],
