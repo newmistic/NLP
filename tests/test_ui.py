@@ -1,3 +1,4 @@
+import html
 import json
 import os
 from pathlib import Path
@@ -52,11 +53,14 @@ def test_page_private_group_and_pause(tmp_path: Path):
         app.query_params["enter"] = "1"
         app.run(timeout=30)
         assert not app.exception
-        app.chat_input[0].set_value("Hello").run(timeout=30)
+        message = "Hello\n\n```python\n    print('<b>literal</b>')\n```\n\nStill in the same message"
+        app.chat_input[0].set_value(message).run(timeout=30)
         assert not app.exception
-        page = "\n".join(block.value for block in app.markdown)
-        assert "Hello" in page
-        assert "Got it" in page
+        transcript, = app.get("html")
+        assert not transcript.proto.unsafe_allow_javascript
+        assert f'<span class="src">{html.escape(message)}</span>' in transcript.proto.body
+        assert transcript.proto.body.count('class="msg mine"') == 1
+        assert '<span class="src">Got it</span>' in transcript.proto.body
 
         app.query_params["room"] = "room_group"
         app.run(timeout=30)
@@ -64,14 +68,14 @@ def test_page_private_group_and_pause(tmp_path: Path):
         app.chat_input[0].set_value("Please deliver").run(timeout=30)
         assert not app.exception
         assert not app.info
-        page = "\n".join(block.value for block in app.markdown)
+        page = app.get("html")[0].proto.body
         assert "Deliver this result?" in page
         assert "Reply in the box below" in page
 
         app.chat_input[0].set_value("yes").run(timeout=30)
         assert not app.exception
         assert not app.info
-        page = "\n".join(block.value for block in app.markdown)
+        page = app.get("html")[0].proto.body
         assert "yes" in page
         assert "Got it" in page
     finally:

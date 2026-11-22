@@ -125,7 +125,7 @@ class OfflineRuntime:
         aid = agent if agent.startswith("agent:") else f"agent:{agent}"
         self.responses[aid].extend(actions)
 
-    def iter_content(self, messages, stop=None):
+    def iter_content(self, messages, stop=None, *, json_response=False):
         aid = messages[0]["content"].splitlines()[0]
         instruction = messages[-1]["content"]
         statuses = {task.assignee: task.status for task in self.api.list_tasks("room_group")}

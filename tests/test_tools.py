@@ -29,6 +29,27 @@ def test_file_roundtrip():
     assert run(CODER, "list_files", {}) == "Workspace is empty"
 
 
+def test_read_file_pages_by_character_and_preserves_full_small_reads():
+    path = "long.txt"
+    content = "甲" * 4000 + "第二页\n"
+    run(CODER, "write_file", {"path": path, "content": content})
+    first = run(CODER, "read_file", {"path": path})
+    marker, _, text = first.partition("\n")
+    assert "offset=4000" in marker
+    assert text + run(CODER, "read_file", {"path": path, "offset": 4000}) == content
+    assert "offset must be" in run(CODER, "read_file", {"path": path, "offset": -1})
+    assert "limit must be" in run(CODER, "read_file", {"path": path, "limit": True})
+
+
+def test_write_actions_with_missing_arguments_leave_the_existing_file_intact():
+    path = "notes.md"
+    run(CODER, "write_file", {"path": path, "content": "original"})
+    assert "'content'" in run(CODER, "write_file", {"path": path})
+    assert "'content'" in run(CODER, "append_file", {"path": path, "content": None})
+    assert "'new'" in run(CODER, "edit_file", {"path": path, "old": "original"})
+    assert run(CODER, "read_file", {"path": path}) == "original"
+
+
 def test_edit_file_error_branches():
     assert run(CODER, "edit_file", {"path": "none.md", "old": "a", "new": "b"}) == "No such file: none.md"
     run(CODER, "write_file", {"path": "a.md", "content": "alpha"})
@@ -101,6 +122,14 @@ def test_run_tests_failure_has_exit_code():
     assert result.exit_code == 1
     assert result.status == "failed"
     assert "1 failed" in result.output
+
+
+def test_run_tests_collection_error_includes_source_diagnostic():
+    run(CODER, "write_file", {"path": "test_broken.py", "content": "def test_broken(:\n    pass\n"})
+    result = run_execution(CODER, "run_tests", {"path": "test_broken.py"})
+    assert result.ok is False
+    assert "test_broken.py" in result.output
+    assert "SyntaxError" in result.output
 
 
 def test_gated_tools_need_permission():

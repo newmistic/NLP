@@ -105,16 +105,16 @@ class OrchestratorSkillsTests(unittest.TestCase):
         self.assertIn("Do not infer that tests passed without evidence", self.rt.calls[-1][1])
 
     def test_explicit_null_fails_without_creating_tasks(self):
-        self.rt.queue("planner", {**PLAN, "skill": None})
+        self.rt.queue("planner", *[{**PLAN, "skill": None}] * 3)
         self.rt.send()
         self.assertEqual(self.rt.api.list_tasks("room_group"), [])
         self.assertIn("requested skill must be non-empty text", self.rt.messages["room_group"][-1].content)
 
     def test_unknown_explicit_skill_does_not_create_tasks_or_run_workers(self):
-        self.happy("not_registered")
+        self.rt.queue("planner", *[{**PLAN, "skill": "not_registered"}] * 3)
         self.rt.send()
         self.assertEqual(self.rt.api.list_tasks("room_group"), [])
-        self.assertEqual([call[0] for call in self.rt.calls], ["agent:planner"])
+        self.assertEqual([call[0] for call in self.rt.calls], ["agent:planner"] * 3)
         self.assertIn("Unknown requested skill", self.rt.messages["room_group"][-1].content)
 
     def test_broken_config_is_reported_before_planner_or_tasks_run(self):

@@ -84,6 +84,7 @@ def messages_html(messages: list[Message]) -> str:
     rows: list[str] = []
     for message in messages:
         content = html.escape(message.content)
+        message_id = html.escape(message.id)
         tag = KIND_LABELS.get(message.kind, "")
         tag_html = f'<div class="tag">{tag}</div>' if tag else ""
         hint = _hint(message)
@@ -92,7 +93,7 @@ def messages_html(messages: list[Message]) -> str:
         stream = "0" if message.sender.kind == "human" else "1"
         if message.sender.kind == "human":
             rows.append(
-                f'<div class="msg mine" data-mid="{message.id}" data-stream="{stream}">'
+                f'<div class="msg mine" data-mid="{message_id}" data-stream="{stream}">'
                 f'<div class="time">{when}</div>'
                 f'<div class="bubble">{tag_html}'
                 f'<span class="typed"></span><span class="src">{content}</span>'
@@ -104,7 +105,7 @@ def messages_html(messages: list[Message]) -> str:
         mark = AGENT_MARK.get(message.sender.id, "A")
         name = html.escape(message.sender.name)
         rows.append(
-            f'<div class="msg" data-mid="{message.id}" data-stream="{stream}">'
+            f'<div class="msg" data-mid="{message_id}" data-stream="{stream}">'
             '<div class="msg-meta">'
             f'<span class="dot" style="background:{color}">{mark}</span>'
             f'<span class="who" style="color:{color}">{name}</span>'

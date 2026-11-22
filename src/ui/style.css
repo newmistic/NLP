@@ -740,7 +740,7 @@ button[data-testid="stChatInputSubmitButton"].pause-submit::after {
   padding: 6px var(--space-1) !important;
 }
 
-[data-testid="stHtml"] {
+[data-testid="stHtml"]:not(:has(.chat-wrap)) {
   height: 0 !important;
   min-height: 0 !important;
   margin: 0 !important;

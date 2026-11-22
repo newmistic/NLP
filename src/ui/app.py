@@ -327,7 +327,8 @@ def _follow_chat() -> None:
 def _render_transcript(room_id: str) -> None:
     room = get_room(room_id)
     show_history = _param("panel") == "history"
-    live = "1" if running(room.id) else "0"
+    is_running = running(room.id)
+    live = "1" if is_running else "0"
     replay = "1" if st.session_state.get("replay_room") == room.id else "0"
     if replay == "1":
         st.session_state.pop("replay_room", None)
@@ -346,22 +347,23 @@ def _render_transcript(room_id: str) -> None:
             label = html.escape(f"{_when(item['created_at'])}  {item['title']}".strip())
             parts.append(f'<a href="?room={room.id}&open={item["id"]}" target="_self">{label}</a>')
         parts.append("</div></div></div>")
-        st.markdown("".join(parts), unsafe_allow_html=True)
+        st.html("".join(parts))
         return
     if room.kind == "group":
         parts.append(tasks_html(list_tasks(room.id)))
     parts.append(messages_html(list_messages(room.id)))
-    if running(room.id):
+    if is_running:
         parts.append(
             '<div class="msg pending"><div class="msg-meta">'
             '<span class="time">Working…</span></div></div>'
         )
     parts.append("</div></div>")
-    st.markdown("".join(parts), unsafe_allow_html=True)
+    # Markdown can split the HTML block at blank lines inside a message.
+    st.html("".join(parts))
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
     _type_chat(room.id)
-    if running(room.id):
+    if is_running:
         _follow_chat()
 
 

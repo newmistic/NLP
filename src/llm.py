@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -123,6 +124,7 @@ def _read_stream(response, stop: Callable[[], bool] | None) -> Iterator[str]:
 def iter_content(
     messages: list[dict[str, str]],
     stop: Callable[[], bool] | None = None,
+    *, json_response: bool = False,
 ) -> Iterator[str]:
     """按模型生成顺序交出文本。测试里的假 complete 一次交完整段。"""
     if _override is not None:
@@ -131,10 +133,10 @@ def iter_content(
             yield text
         return
     label, api_key, base, model = _active()
-    payload = json.dumps(
-        {"model": model, "messages": messages, "temperature": 0.3, "stream": True},
-        ensure_ascii=False,
-    ).encode("utf-8")
+    params = {"model": model, "messages": messages, "temperature": 0.3, "stream": True}
+    if json_response and label == "DeepSeek" and urllib.parse.urlsplit(base).hostname == "api.deepseek.com":
+        params.update(response_format={"type": "json_object"}, max_tokens=12000)
+    payload = json.dumps(params, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         f"{base}/chat/completions",
         data=payload,

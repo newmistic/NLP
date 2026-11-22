@@ -56,7 +56,8 @@ def test_scenario_group_replies_in_member_order(tmp_path: Path, monkeypatch):
     def fake(_messages):
         return '{"type":"reply","content":"Got it"}'
 
-    monkeypatch.setattr("src.orchestrator.iter_content", lambda messages, stop=None: iter([fake(messages)]))
+    monkeypatch.setattr("src.orchestrator.iter_content",
+                        lambda messages, stop=None, json_response=False: iter([fake(messages)]))
     post_message("room_group_software", human, "task", "Build a booking system")
     handle_turn("room_group_software")
     speakers = [message.sender.id for message in list_messages("room_group_software") if message.sender.kind == "agent"]

@@ -33,7 +33,7 @@ def test_page_generates_executes_and_delivers_real_artifact(runtime, monkeypatch
         app.run(timeout=30)
         app.chat_input[0].set_value("Create hello.py printing Hello, use code_task skill").run(timeout=30)
         assert not app.exception
-        assert "Which greeting?" in "\n".join(block.value for block in app.markdown)
+        assert "Which greeting?" in app.get("html")[0].proto.body
         task_ids = {task.id for task in api.list_tasks("room_group")}
         assert len(task_ids) == 4
 
@@ -41,7 +41,7 @@ def test_page_generates_executes_and_delivers_real_artifact(runtime, monkeypatch
         assert not app.exception
         assert {task.id for task in api.list_tasks("room_group")} == task_ids
         assert (workspace("agent:coder") / "hello.py").read_text() == "print('Hello')\n"
-        page = "\n".join(block.value for block in app.markdown)
+        page = app.get("html")[0].proto.body
         assert "run_python: Hello" in page
         assert "Deliver this result?" in page
         app.chat_input[0].set_value("yes").run(timeout=30)

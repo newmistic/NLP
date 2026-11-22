@@ -7,7 +7,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
@@ -19,6 +19,7 @@ from src.qa_feedback import QA_STRATEGIES, plan_qa_timing
 
 PLANNER = "agent:planner"
 WORKERS = ("agent:researcher", "agent:coder", "agent:reviewer")
+_REVIEW_ROLES = {"agent:reviewer", "agent:qa", "agent:fact_checker", "agent:risk"}
 _STAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _GRAPH_TASK_ID = re.compile(r"task_[0-9a-f]{32}\Z")
 _locks_guard = threading.Lock()
@@ -38,6 +39,7 @@ class Stage:
     kind: str
     revises: str | None = None
     reuse_delivery: bool = False
+    produces_artifact: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,46 @@ def _legacy_stages(research: str, code: str, review: str) -> tuple[Stage, ...]:
     )
 
 
+def normalize_model_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """Repair model omissions without changing explicit stage kinds or edges."""
+    raw = plan.get("stages")
+    if not isinstance(raw, list) or not all(isinstance(stage, dict) for stage in raw):
+        return plan
+    stage_ids = {stage["id"] for stage in raw if isinstance(stage.get("id"), str)}
+
+    def normalized_dependencies(value: Any) -> Any:
+        if isinstance(value, str) and value in stage_ids:
+            return [value]
+        if isinstance(value, list) and all(isinstance(key, str) and key in stage_ids for key in value):
+            return list(dict.fromkeys(value))
+        return value
+
+    stages = []
+    for index, stage in enumerate(raw):
+        values = [normalized_dependencies(stage[key]) for key in
+                  ("depends_on", "dependsOn", "dependencies", "prerequisites")
+                  if stage.get(key) is not None]
+        if values and any(value != values[0] for value in values[1:]):
+            raise DispatchError(f"Stage {stage.get('id')} supplies conflicting dependency fields")
+        # The planning protocol starts with a root. Later omissions can alter job order,
+        # so leave them invalid for the coordinator to correct.
+        dependencies = values[0] if values else ([] if index == 0 else None)
+        normalized = {**stage, "depends_on": dependencies}
+        if normalized.get("kind") is None:
+            revises = stage.get("revises")
+            if isinstance(revises, str) and revises in stage_ids:
+                normalized["kind"] = "review"
+            else:
+                assigned = stage.get("assignee")
+                # An established reviewer checks an upstream result. A root QA
+                # task can instead prepare checks for the implementation.
+                checks_upstream = (isinstance(assigned, str) and assigned in _REVIEW_ROLES
+                                   and bool(dependencies) and stage.get("produces_artifact") is not True)
+                normalized["kind"] = "review" if checks_upstream else "work"
+        stages.append(normalized)
+    return {**plan, "stages": stages}
+
+
 def _parse_stages(raw: Any, room: Room) -> tuple[Stage, ...]:
     if not isinstance(raw, list) or not raw:
         raise DispatchError("A plan needs a non-empty stages list")
@@ -140,7 +182,13 @@ def _parse_stages(raw: Any, room: Room) -> tuple[Stage, ...]:
         reuse_delivery = item.get("reuse_delivery", False)
         if type(reuse_delivery) is not bool:
             raise DispatchError(f"Stage {stage_id} reuse_delivery must be a boolean")
-        stages[stage_id] = Stage(stage_id, assignee, goal, tuple(depends_on), kind, revises, reuse_delivery)
+        produces_artifact = item.get("produces_artifact")
+        if produces_artifact is not None and type(produces_artifact) is not bool:
+            raise DispatchError(f"Stage {stage_id} produces_artifact must be a boolean")
+        if kind == "review" and produces_artifact:
+            raise DispatchError(f"Review {stage_id} cannot be the implementation stage")
+        stages[stage_id] = Stage(stage_id, assignee, goal, tuple(depends_on), kind, revises,
+                                 reuse_delivery, produces_artifact)
 
     dependencies = {key: stage.depends_on for key, stage in stages.items()}
     for key, sources in dependencies.items():
@@ -178,6 +226,59 @@ def _descendants(stage_id: str, stages: tuple[Stage, ...]) -> set[str]:
     return reachable
 
 
+def _configure_artifact_stages(
+    stages: tuple[Stage, ...], file_capable: frozenset[str], *, reuse_delivery: bool,
+) -> tuple[Stage, ...]:
+    """Bind artifact requirements to reviewed work rather than to a role or stage name."""
+    eligible = {stage.id for stage in stages if stage.kind == "work"
+                and stage.assignee in file_capable and stage.produces_artifact is not False}
+    declared = {stage.id for stage in stages if stage.produces_artifact}
+    if declared - eligible:
+        raise DispatchError("Assign artifact-producing work to agents with file-writing tools")
+    descendants = {stage_id: _descendants(stage_id, stages) for stage_id in eligible}
+    required = set()
+    reviews = [stage for stage in stages if stage.kind == "review"]
+    for review in reviews:
+        upstream = {stage_id for stage_id, reachable in descendants.items() if review.id in reachable}
+        if upstream & declared:
+            required.update(upstream & declared)
+        elif review.revises in upstream:
+            required.add(review.revises)
+        else:
+            required.update(stage_id for stage_id in upstream if not upstream & descendants[stage_id])
+    # Packaging can create documentation or release files after verification.
+    # Those stages cannot replace the primary artifact that the review depends on.
+    ancillary = set()
+    for review in reviews:
+        if any(review.id in descendants[stage_id] for stage_id in required):
+            ancillary.update(_descendants(review.id, stages))
+    if declared - required - ancillary:
+        raise DispatchError("Include each artifact-producing stage among a review's prerequisites")
+    if not required:
+        raise DispatchError("Include a review depending on work by an agent with file-writing tools")
+    carryover = set()
+    if reuse_delivery:
+        # A required producer may rely on a separate inspection or preparation
+        # stage. Its work prerequisites need the same approved inputs as the producer.
+        carryover = required | {stage.id for stage in stages if stage.kind == "work"
+                                and required & _descendants(stage.id, stages)}
+    # If an independent reviewer depends on exactly one producer, there is an
+    # unambiguous work stage to revise when the review fails.
+    by_id = {stage.id: stage for stage in stages}
+    configured = []
+    for stage in stages:
+        revises = stage.revises
+        if stage.kind == "review" and revises is None:
+            targets = [key for key in required if stage.id in descendants[key]
+                       and stage.assignee != by_id[key].assignee]
+            if len(targets) == 1:
+                revises = targets[0]
+        produces_artifact = stage.id in required
+        configured.append(replace(stage, produces_artifact=produces_artifact, revises=revises,
+                                  reuse_delivery=stage.reuse_delivery or stage.id in carryover))
+    return tuple(configured)
+
+
 class TaskDispatcher:
     """Create a plan and dispatch one ready stage at a time for its room."""
 
@@ -201,6 +302,7 @@ class TaskDispatcher:
 
     def create(
         self, plan: Mapping[str, Any], *, coordinator_id: str | None = None, qa_strategy: str | None = None,
+        artifact_producers: frozenset[str] | None = None, reuse_delivery: bool = False,
     ) -> TaskGroup:
         with self._lock:
             if self._parent_id is not None:
@@ -226,6 +328,11 @@ class TaskDispatcher:
                 stages = _legacy_stages(research, code, review)
             else:
                 stages = _parse_stages(plan["stages"], room)
+                if artifact_producers is not None:
+                    stages = _configure_artifact_stages(stages, artifact_producers, reuse_delivery=reuse_delivery)
+                elif reuse_delivery:
+                    stages = tuple(replace(stage, reuse_delivery=True) if stage.produces_artifact else stage
+                                   for stage in stages)
                 if qa_strategy is not None:
                     stages, qa_eligible, qa_precheck_id = plan_qa_timing(stages, qa_strategy)
 
