@@ -64,6 +64,7 @@ def _proposal_plan(summary: str, brief: str, web: bool, query: str, reuse: bool)
         f"{skills['research']}\n"
         "Research and save one complete simulation, including an easy-to-read introduction, a proposed allocation "
         "with instruments, weights and amounts that agree, the allocation rationale, material risks, and data limitations. "
+        "Start with the proposal file and keep the client introduction and supporting sections in that file. "
         "Label delegated or missing client preferences as assumptions. If public data cannot be verified, "
         "use clearly marked illustrative scenarios and omit unsupported current prices, forecasts, fees or tax claims. "
         "Use one consistent set of assumptions and explain any stress scenario beside its inputs.\n"
