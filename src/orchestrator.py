@@ -15,7 +15,7 @@ from src.evolution import TaskTrace, record_episode, record_failure, record_tool
 from src import llm as llm_api
 from src.llm import LLMError, iter_content
 from src.materials import MaterialCache
-from src.models import Member, Room
+from src.models import Member, Room, Task
 from src.sandbox import workspace
 from src.session import store
 from src.session.api import (
@@ -26,6 +26,7 @@ from src.session.api import (
     post_message,
     set_status,
 )
+from src.stage_handoffs import capture_stage_artifacts
 from src.task_dispatcher import DispatchError, TaskDispatcher
 from src.tools import GATED, run as run_tool, run_execution
 
@@ -138,6 +139,12 @@ def _begin_group(room_id: str) -> None:
     if room.status != "active":
         _status(room_id, "active", "Next task")
         room = get_room(room_id)
+    if room.scene.split(":")[-1] == "newsroom":
+        from src import newsroom_workflow
+
+        if newsroom_workflow.applies_to(room):
+            newsroom_workflow.start(room_id)
+            return
     coordinator = _coordinator(room)
     plan = _plan(room_id, coordinator)
     if plan is None:
@@ -147,7 +154,7 @@ def _begin_group(room_id: str) -> None:
     except DispatchError as exc:
         _status(room_id, room.status, f"Failed: {exc}")
         return
-    _save(room_id, {
+    state = {
         "parent_id": group.parent.id,
         "revised": False,
         "review_passed": True,
@@ -155,14 +162,24 @@ def _begin_group(room_id: str) -> None:
         "wait": None,
         "tool_outputs": [],
         "material_cache": {},
-    })
+    }
+    if plan.get("fund_proposal") is True:
+        state.update(fund_proposal=True, review_passed=False, stage_artifacts={}, events={},
+                     use_web_sources=plan["use_web_sources"], search_query=plan["search_query"])
+    _save(room_id, state)
     _emit(room_id, coordinator, "task", str(plan.get("summary") or ""), group.parent.id)
-    _drive(room_id)
+    if state.get("fund_proposal"):
+        from src import newsroom_workflow
+
+        newsroom_workflow._drive(room_id, state)
+    else:
+        _drive(room_id)
 
 
 def _drive(room_id: str) -> None:
     state = _load(room_id)
     dispatcher = TaskDispatcher.load(room_id, state["parent_id"])
+    fund = get_room(room_id).scene.split(":")[-1] == "fund"
     while True:
         if _stopped(room_id):
             _status(room_id, get_room(room_id).status, "Paused.")
@@ -171,11 +188,15 @@ def _drive(room_id: str) -> None:
         if task is None:
             _ask_deliver(room_id, state)
             return
+        stage = dispatcher.stage_for(task.id)
+        current_files = []
         for upstream in dispatcher.inputs_for(task.id):
             _handoff(upstream.assignee, task.assignee, upstream.id)
-        stage = dispatcher.stage_for(task.id)
+            if fund and stage.kind == "review":
+                current_files.extend(f'handoff/{upstream.id}/{entry["path"]}'
+                                     for entry in _fund_stage_artifacts(room_id, upstream))
         _announce(room_id, task)
-        action = _stage_action(room_id, task, stage)
+        action = _stage_action(room_id, task, stage, current_files=current_files)
         if action is None:
             if get_room(room_id).pause is None and _stopped(room_id):
                 dispatcher.block(task.id, "Paused")
@@ -190,19 +211,31 @@ def _drive(room_id: str) -> None:
                 thought_ms=action.get("_thought_ms"),
             )
         if stage.kind == "review" and action.get("type") == "review" and action.get("passed") is not True:
+            finding = _text(action)
             if stage.revises and not state.get("revised"):
-                dispatcher.request_revision(task.id, _text(action) or "Revise the previous stage")
+                target = dispatcher.revision_target(task.id) if fund else None
+                reason = finding or "Revise the previous stage"
+                dispatcher.request_revision(task.id, reason)
                 state = _load(room_id)
                 state["revised"] = True
+                if target is not None:
+                    state["fund_revision"] = {
+                        "task_id": target.id,
+                        "findings": reason,
+                        "versions": {entry["path"]: entry["sha256"] for entry in _fund_stage_artifacts(room_id, target)},
+                    }
                 _save(room_id, state)
                 continue
-            dispatcher.fail(task.id, _text(action) or "Review failed")
+            dispatcher.fail(task.id, finding or "Review failed")
             _remember(room_id, "failed")
             state = _load(room_id)
             state["recorded"] = True
             state["review_passed"] = False
             _save(room_id, state)
-            _ask_deliver(room_id, _load(room_id))
+            if fund:
+                _status(room_id, "stopped", "Risk review did not pass. See the Risk Manager's findings.")
+            else:
+                _ask_deliver(room_id, _load(room_id))
             return
         if stage.kind == "review":
             state = _load(room_id)
@@ -217,6 +250,22 @@ def _drive(room_id: str) -> None:
             )
             _save(room_id, state)
         dispatcher.complete(task.id, _text(action) or "done")
+        if fund and state.get("fund_revision", {}).get("task_id") == task.id:
+            state = _load(room_id)
+            state.pop("fund_revision", None)
+            _save(room_id, state)
+
+
+def _fund_stage_artifacts(room_id: str, task: Task) -> list[dict]:
+    paths = []
+    for message in list_messages(room_id):
+        if message.task_id != task.id or message.kind != "tool_result":
+            continue
+        for prefix in _FILE_SAVE_PREFIXES:
+            if message.content.startswith(prefix):
+                paths.append(message.content.removeprefix(prefix).strip())
+                break
+    return [file for file in capture_stage_artifacts(task.assignee, paths) if file.get("content", "").strip()]
 
 
 _FILLER = {"got it", "done", "completed"}
@@ -273,7 +322,7 @@ def _plan_saved_file(room_id: str) -> bool:
     )
 
 
-def _stage_action(room_id: str, task: Any, stage: Any) -> dict[str, Any] | None:
+def _stage_action(room_id: str, task: Any, stage: Any, *, current_files: list[str] | None = None) -> dict[str, Any] | None:
     if stage.kind == "review":
         instruction = (
             "output review\nCheck this work against what the person asked, and say whether it passes.\n"
@@ -286,6 +335,12 @@ def _stage_action(room_id: str, task: Any, stage: Any) -> dict[str, Any] | None:
             "Then return one review JSON. Do not read the same page again.\n"
             f"{task.goal}"
         )
+        if current_files:
+            paths = "\n".join(f"- {path}" for path in current_files)
+            instruction += (
+                "\nOpen these current handoff files first. Follow each displayed next offset until the file is complete.\n"
+                f"{paths}"
+            )
         return _run_agent(
             room_id, task.assignee, instruction, expect="review", task_id=task.id, max_steps=8, post=False,
         )
@@ -337,6 +392,11 @@ def _ask_deliver(room_id: str, state: dict[str, Any] | None = None) -> None:
 
 def _resume(room_id: str, answer: str) -> None:
     state = _load(room_id)
+    if state.get("newsroom") or state.get("fund_proposal"):
+        from src import newsroom_workflow
+
+        newsroom_workflow.resume(room_id, answer, state)
+        return
     kind = state.get("wait")
     state["wait"] = None
     _save(room_id, state)
@@ -609,6 +669,13 @@ def _finish(room_id: str, answer: str, review_passed: bool) -> None:
 
 def _plan(room_id: str, coordinator: Member) -> dict[str, Any] | None:
     room = get_room(room_id)
+    if room.scene.split(":")[-1] == "fund":
+        from src import fund_workflow
+
+        if fund_workflow.applies_to(room):
+            plan = fund_workflow.plan(room_id, coordinator)
+            if plan is None or plan.get("mode") != "other" or plan.get("stages"):
+                return plan
     roster = "\n".join(
         f"- {member.id} {member.name}: {', '.join(load_profile(member.id).tools) or 'no tools'}"
         for member in room.members
@@ -673,12 +740,43 @@ def _run_agent(
     post: bool = True,
 ) -> dict[str, Any] | None:
     member = _member(room_id, agent_id)
-    cache = MaterialCache(agent_id, room_id, task_id, _load(room_id).get("material_cache"))
+    state = _load(room_id)
+    cache = MaterialCache(agent_id, room_id, task_id, state.get("material_cache"))
     limit = max(max_steps, 1)
     thought = 0
     step = 0
     free_reads = 0
     free_cut = True
+    software_review = (
+        expect == "review" and agent_id == "agent:qa" and get_room(room_id).scene.split(":")[-1] == "software"
+    )
+    if software_review:
+        instruction += (
+            "\nFor a long-running program, run the supplied tests or a short smoke test of the handoff. "
+            "If testing through a local server, check a real response and stop the server before the test exits."
+        )
+    timed_out = False
+    recovered_execution = False
+    fund_stage = (
+        task_id is not None and agent_id in {"agent:research", "agent:risk", "agent:marketing"}
+        and get_room(room_id).scene.split(":")[-1] == "fund"
+    )
+    fund_writers = (
+        _FUND_WRITE_TOOLS.intersection(load_profile(agent_id).tools)
+        if fund_stage and expect == "reply"
+        else set()
+    )
+    fund_review = fund_stage and expect == "review"
+    fund_reads = []
+    revision = state.get("fund_revision", {}) if fund_writers else {}
+    if revision.get("task_id") != task_id:
+        revision = {}
+    before = revision.get("versions", {})
+    fund_write_pending = bool(revision) and not _fund_revision_saved(agent_id, before)
+    if revision:
+        instruction += f'\nAddress these Risk Manager findings and save the revised proposal.\n{revision["findings"]}'
+        if before:
+            instruction += "\nUpdate the proposal in the existing workspace path.\n" + "\n".join(before)
 
     def _say(text: str) -> None:
         nonlocal thought, observations
@@ -701,7 +799,15 @@ def _run_agent(
         if _stopped(room_id):
             return None
         step += 1
-        messages = build(agent_id, room_id, instruction, task_id=task_id, observations=observations)
+        revision_save_due = bool(revision) and fund_write_pending and step > limit - 3
+        prompt = instruction
+        build_options = {}
+        if revision_save_due:
+            prompt += "\nNow use a listed file-writing tool to save the changed proposal."
+            build_options["allowed_tools"] = tuple(sorted(fund_writers))
+        messages = build(agent_id, room_id, prompt, task_id=task_id, observations=observations, **build_options)
+        if fund_reads:
+            messages[-1]["content"] += "\n\nCurrent documents read with tools\n" + "\n\n".join(fund_reads)
         if expect == "plan":
             messages[0]["content"] += (
                 "\n本轮规划协议："
@@ -721,12 +827,27 @@ def _run_agent(
         if _stopped(room_id):
             return None
         parsed = _parse(raw)
-        if _unfinished_tool(raw):
-            observations += (
-                "\nThat tool call was cut off before the JSON finished. "
-                "Do not paste it into the chat. "
-                "Save the file in shorter pieces with write_file, then append_file."
-            )
+        invalid_fund_write = False
+        if fund_writers and parsed.get("type") == "reply":
+            recovered, attempted = _fund_write_action(raw, fund_writers)
+            if not attempted:
+                recovered, attempted = _fund_write_action(str(parsed.get("content") or ""), fund_writers)
+            if recovered is not None:
+                parsed = recovered
+            elif attempted:
+                invalid_fund_write = fund_write_pending = True
+        if invalid_fund_write or _unfinished_tool(raw):
+            if invalid_fund_write:
+                observations += (
+                    "\nReturn a complete JSON file-writing action using one of your listed tools. "
+                    "Escape newlines inside strings and keep the file content concise."
+                )
+            else:
+                observations += (
+                    "\nThat tool call was cut off before the JSON finished. "
+                    "Do not paste it into the chat. "
+                    "Save the file in shorter pieces with write_file, then append_file."
+                )
             if free_cut:
                 free_cut = False
                 step -= 1
@@ -752,18 +873,25 @@ def _run_agent(
         if kind == "tool":
             name = str(action.get("name") or "")
             args = action.get("args") if isinstance(action.get("args"), dict) else {}
+            if revision_save_due and name not in fund_writers:
+                observations += "\nSave the revised proposal with a listed file-writing tool."
+                continue
             if name in GATED:
                 _hold(room_id, "tool", agent_id, task_id, instruction, observations, expect, name, args)
                 return None
             seen = sum(observations.count(f"\nTOOL {tool}:") for tool in _BROWSE_TOOLS)
             if name in _BROWSE_TOOLS and seen >= 4:
                 if expect == "review":
-                    _spare_read("\nStop reading. Return the review JSON now.")
+                    if timed_out and not recovered_execution:
+                        _spare_read("\nUse the current handoff to run a bounded check, then return the review.")
+                    else:
+                        _spare_read("\nStop reading. Return the review JSON now.")
                 else:
                     _spare_read("\nStop reading. Save the deliverable with write_file or edit_file now.")
                 continue
             tool_started = time.perf_counter()
-            output = _invoke(agent_id, name, args)
+            execution = run_execution(agent_id, name, args) if software_review and name in {"run_python", "run_tests"} else None
+            output = execution.output if execution is not None else _invoke(agent_id, name, args)
             tool_ms = max(1, int((time.perf_counter() - tool_started) * 1000))
             if task_id:
                 try:
@@ -771,7 +899,8 @@ def _run_agent(
                 except (OSError, ValueError):
                     pass
             _note_tool(room_id, agent_id, output)
-            marker = f"\nTOOL {name}: {output[:200]}"
+            preview = 4200 if software_review and name == "read_file" else 200
+            marker = f"\nTOOL {name}: {output[:preview]}"
             if name in _BROWSE_TOOLS and marker in observations:
                 _spare_read(
                     f"\nDo not call {name} again. The result is unchanged. "
@@ -784,12 +913,33 @@ def _run_agent(
                 continue
             _emit(room_id, member, "tool_result", output[:500], task_id, thought_ms=tool_ms)
             observations += marker
+            if fund_review and name == "read_file" and output.strip():
+                fund_reads.append(f'{args.get("path", "")} (offset {args.get("offset", 0)})\n{output}')
+            if name in fund_writers:
+                saved = output.startswith(_FILE_SAVE_PREFIXES)
+                if saved and revision:
+                    saved = _fund_revision_saved(agent_id, before, args.get("path"))
+                    if not saved:
+                        observations += "\nThe proposal under review is unchanged. Apply the findings to its existing file."
+                fund_write_pending = not saved
+            if execution is not None and execution.status == "timeout":
+                if not timed_out:
+                    limit = max(limit, step + 3)
+                timed_out, recovered_execution = True, False
+                observations += (
+                    "\nThe command timed out before checking behavior. For a server, run a supplied test, "
+                    "test the handed-off functions without launching the server, or start it briefly, "
+                    "check a real response, and shut it down in finally. "
+                    "Run a bounded check and base the review verdict on its result."
+                )
+            elif timed_out and execution is not None:
+                recovered_execution = execution.ok
             if output.startswith("Wrote ") and str(args.get("path") or "").endswith(".py"):
                 observations += (
                     "\nDo not read this file back. If it has no if __name__ == '__main__' block, "
                     "append_file that block next so python can run it."
                 )
-            if output.startswith("Wrote ") and str(args.get("path") or "").endswith(".md"):
+            if output.startswith("Wrote ") and str(args.get("path") or "").endswith(".md") and not fund_write_pending:
                 observations += "\nThe note is saved. Reply with how to use it. Do not read it back."
             continue
         if kind == "pause":
@@ -809,6 +959,9 @@ def _run_agent(
                 pending_action={"action": "clarify"},
             )
             return None
+        if fund_write_pending:
+            observations += "\nUse a listed file-writing tool and wait for a successful save before reporting completion."
+            continue
         if expect == "review" and step < limit and not _review_ready(parsed):
             spoken = _text(action).strip()
             verdict = _verdict(spoken)
@@ -827,6 +980,9 @@ def _run_agent(
                 "content": spoken,
                 "_thought_ms": thought,
             }
+        if timed_out and not recovered_execution and action.get("passed") is True:
+            observations += "\nA passing verdict needs a successful bounded check after the timeout."
+            continue
         if expect == "reply" and kind != "reply" and step < limit:
             observations += (
                 "\nKeep working. Save the deliverable with write_file or edit_file, "
@@ -875,6 +1031,17 @@ def _run_agent(
         if post and kind != "plan":
             _say(_text(action))
         return action
+    if fund_write_pending:
+        reason = ("The revision did not save a changed proposal." if revision
+                  else "The file-writing action did not save the requested document.")
+        parent_id = _load(room_id).get("parent_id")
+        if parent_id and task_id:
+            TaskDispatcher.load(room_id, parent_id).fail(task_id, reason)
+        _status(room_id, "stopped", f"Failed: {reason}")
+        return None
+    if timed_out:
+        return {"type": "review", "passed": False,
+                "content": "The test run timed out and QA did not record a completed verification."}
     return {"type": "reply", "content": "Stopped after the step limit.", "_thought_ms": thought}
 
 
@@ -1045,6 +1212,41 @@ def _approved(text: str) -> bool:
 
 
 _ACTION_TYPES = {"reply", "tool", "pause", "context", "plan", "review"}
+_FUND_WRITE_TOOLS = {"write_file", "append_file", "edit_file"}
+_FILE_SAVE_PREFIXES = ("Wrote ", "Appended to ", "Updated ")
+
+
+def _fund_revision_saved(agent_id: str, before: dict[str, str], written_path: str | None = None) -> bool:
+    paths = list(before) if before else [written_path] if written_path else []
+    return any(
+        entry.get("content", "").strip() and entry["sha256"] != before.get(entry["path"])
+        for entry in capture_stage_artifacts(agent_id, paths)
+    )
+
+
+def _fund_write_action(text: str, granted: set[str]) -> tuple[dict[str, Any] | None, bool]:
+    payload = text.strip()
+    if payload.startswith("```"):
+        fence, _, body = payload.partition("\n")
+        if fence.strip().casefold() in {"```", "```json"}:
+            payload = body.rstrip().removesuffix("```").strip()
+    if not payload.startswith("{"):
+        return None, False
+    try:
+        data = json.loads(payload, strict=False)
+    except json.JSONDecodeError:
+        return None, bool(re.search(r'"(?:name|type)"\s*:\s*"(?:write_file|append_file|edit_file)"', payload))
+    if not isinstance(data, dict):
+        return None, False
+    kind = data.get("type")
+    name = data.get("name") if kind == "tool" else kind
+    if not isinstance(name, str) or name not in _FUND_WRITE_TOOLS:
+        return None, False
+    args = data.get("args")
+    path = args.get("path") if isinstance(args, dict) else None
+    if name not in granted or not isinstance(path, str) or not path.strip() or any(ord(char) < 32 for char in path):
+        return None, True
+    return {"type": "tool", "name": name, "args": args}, True
 
 
 def _parse(raw: str) -> dict[str, Any]:
