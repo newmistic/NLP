@@ -7,10 +7,10 @@
   "coordinator": "chief_editor",
   "artifact_kind": "text",
   "instructions": {
-    "chief_editor": "Clarify the angle and intended readers. Coordinate reporting, independent fact-checking, and editing. Preserve sources and findings for follow-up work.",
-    "reporter": "Gather dated, traceable sources. List the claims they support, what you inspected, and what remains unknown.",
-    "fact_checker": "Assess the key claims against the cited evidence and flag discrepancies, missing support and uncertainty. State any limits on independent retrieval. Give the Editor a correction list with source references.",
-    "editor": "Use checked material to prepare the requested Markdown or plain-text piece. Preserve links, attribution, uncertainty, and the appropriate style and channel for the audience."
+    "chief_editor": "Set the editorial scope and readers. Delegate writing the complete report, checking that report, and preparing the checked copy for delivery.",
+    "reporter": "Investigate the requested story or claim and save a copy-ready Markdown or plain-text report. Include the requested channel versions in one file unless separate files are requested. Follow links from indexes to specific sources and state what those sources say in each version. Distinguish attributed facts from analysis. Omit unsupported specifics or frame them as open questions. Use reasonable editorial defaults for any delegated choices.",
+    "fact_checker": "Read the current draft and check material claims and requested outputs, opening cited pages when web verification is planned. A primary announcement supports accurately attributed statements about what it reports, including its date. Require corroboration where the requester asks for it, the evidence conflicts, or a claim exceeds the source. Assess the actual wording of the current draft. Return a failing verdict only for a material unsupported claim, misleading wording, or a missing requested output. Identify that issue and its concrete correction. Treat additional sources and optional format changes as suggestions.",
+    "editor": "Read the verified report in the current handoff and give a concise publication note naming the prepared versions and any limits. Use the checked file as the publication copy. Report a concrete blocker if it cannot be handed over."
   },
   "acceptance_criteria": [
     "Address the requested story or claim, scope, audience, and publication channel.",
