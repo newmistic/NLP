@@ -16,6 +16,8 @@ from src.models import Room, Task
 from src.scenario_skills import SkillCatalog
 from src.session.api import get_room, list_messages, pause_room
 from src.stage_handoffs import (
+    MAX_ARTIFACT_BYTES,
+    _artifact_path,
     capture_stage_artifacts,
     prepare_previous_delivery_inputs,
     prepare_stage_inputs,
@@ -33,7 +35,8 @@ DRAFT_WRITE_ATTEMPTS = 5
 CHECK_VERDICT_ATTEMPTS = 4
 BRIEF_SCHEMA = (
     '{"type":"plan","summary":"short title","brief":"scope, audience and formats",'
-    '"use_web_sources":true,"search_query":"short public search query when needed","reuse_delivery":false}'
+    '"use_web_sources":true,"search_query":"short public search query when needed",'
+    '"source_url":"known primary source or official index URL, or empty","reuse_delivery":false}'
 )
 BRIEF_PROMPT = (
     "Write a short editorial brief for the current newsroom request. "
@@ -41,11 +44,16 @@ BRIEF_PROMPT = (
     "and the Editor to prepare the checked copy. Preserve the topic, scope, readers, formats and sourcing constraints. "
     "Set use_web_sources to true if outside evidence is needed, or false if the supplied materials suffice. "
     "For a public search, set search_query to a short query using the requested subject and any named organization or place. "
+    "Give a known official publication or research index as source_url when it is relevant; leave it empty if uncertain. "
     "Set reuse_delivery to true only when the request builds on an approved delivery. "
     "Keep editorial defaults within the requested scope. Require a fixed number of sources only when the requester specifies one. "
     "Make delegated editorial choices using reasonable defaults. Return a pause only for an essential decision."
 )
 _PARTIAL = re.compile(r"^\[Partial file\. Continue with read_file offset=(\d+)\.\]")
+_SEARCH_STOP_WORDS = frozenset((
+    "about and are announcement announcements article current for from how latest news official recent release "
+    "report search site source study the this with www http https com org edu"
+).split())
 
 
 def applies_to(room: Room) -> bool:
@@ -81,7 +89,8 @@ def _pause(room_id: str, agent_id: str, question: str, task_id: str | None = Non
 def start(room_id: str) -> None:
     chief = orch._coordinator(get_room(room_id))
     skill = SkillCatalog.from_directory().select(scene="newsroom")
-    state = {"newsroom": True, "review_passed": False, "stage_artifacts": {}, "events": {}}
+    state = {"newsroom": True, "review_passed": False, "stage_artifacts": {}, "events": {},
+             "revision": "", "revision_count": 0}
     orch._save(room_id, state)
     instruction = f"{BRIEF_PROMPT}\nLocal date for relative dates: {date.today().isoformat()}."
     for _ in range(3):
@@ -122,7 +131,13 @@ def start(room_id: str) -> None:
         return
     search_query = brief.get("search_query")
     search_query = " ".join(search_query.split())[:200] if isinstance(search_query, str) else ""
-    state.update(parent_id=group.parent.id, use_web_sources=web, search_query=search_query or summary.strip()[:200])
+    source_url = brief.get("source_url")
+    source_url = source_url.strip() if isinstance(source_url, str) else ""
+    state.update(
+        parent_id=group.parent.id, use_web_sources=web, search_query=search_query or summary.strip()[:200],
+        source_url=source_url if web_sources._http_url(source_url) else "",
+        requested_source=_requested_url(room_id),
+    )
     orch._save(room_id, state)
     orch._emit(room_id, chief, "task", group.parent.goal, group.parent.id)
     _drive(room_id, state)
@@ -179,15 +194,19 @@ def _drive(room_id: str, state: dict) -> None:
                 dispatcher.block(task.id, "Paused")
             return
         result = action["content"]
-        if action["type"] == "review" and action["passed"] is False and not state.get("revision"):
+        revision_count = state.get("revision_count", int(bool(state.get("revision"))))
+        revision_limit = 2 if state.get("fund_proposal") else 1
+        if action["type"] == "review" and action["passed"] is False and revision_count < revision_limit:
             target = dispatcher.revision_target(task.id)
             if target is None:
                 raise DispatchError("The newsroom check has no draft to revise")
             dispatcher.request_revision(task.id, result)
             state["revision"] = result
+            state["revision_count"] = revision_count + 1
+            source_terms = _draft_source_terms(state)
             state["events"][target.id] = [
                 event for event in state["events"].get(target.id, [])
-                if (event["name"] == "fetch_url" and web_sources.has_source_text(event["output"]))
+                if _is_source(event, source_terms)
                 or (state.get("fund_proposal") and event["name"] in {"search", "fetch_url"})
             ]
             state["events"].pop(task.id, None)
@@ -208,40 +227,110 @@ def _drive(room_id: str, state: dict) -> None:
         dispatcher.complete(task.id, result)
 
 
-def _read_all(events: list[dict], paths: set[str]) -> bool:
+def _readable(output: str) -> bool:
+    return bool(output.strip()) and not output.startswith(("No such file:", "read_file ", "Path "))
+
+
+def _pending_reads(events: list[dict], paths: set[str], *, pages: dict[str, list[str]] | None = None) -> dict[str, int]:
     remaining = dict.fromkeys(paths, 0)
     for event in events:
         path, output = event["path"], event["output"]
         if (event["name"] != "read_file" or path not in remaining or event["offset"] != remaining[path]
-                or not output.strip() or output.startswith(("No such file:", "read_file ", "Path "))):
+                or not _readable(output)):
             continue
         partial = _PARTIAL.match(output)
+        if pages is not None:
+            pages.setdefault(path, []).append(output.partition("\n")[2] if partial else output)
         if partial:
             remaining[path] = int(partial[1])
         else:
             remaining.pop(path)
-    return not remaining
+    return remaining
 
 
-def _draft_files(task: Task, events: list[dict], previous: list[dict]) -> list[dict]:
-    written = [event["path"] for event in events if event["saved"]]
+def _read_all(events: list[dict], paths: set[str]) -> bool:
+    return not _pending_reads(events, paths)
+
+
+def _handoff_text(events: list[dict], paths: set[str]) -> str:
+    pages: dict[str, list[str]] = {}
+    _pending_reads(events, paths, pages=pages)
+    return "\n\n".join(f"{path}\n{''.join(pages[path])}" for path in sorted(pages))
+
+
+def _read_handoff(room_id: str, task: Task, stage_id: str, paths: dict[str, str], events: list[dict]) -> None:
+    """Read all pages of the current handoff before requesting the model's judgment or note."""
+    for path, offset in sorted(_pending_reads(events, set(paths.values())).items()):
+        while offset <= MAX_ARTIFACT_BYTES and not orch._stopped(room_id):
+            action = {"type": "tool", "name": "read_file", "args": {"path": path, "offset": offset}}
+            event, _ = _tool(room_id, task, stage_id, action, paths, events)
+            if event is None or not _readable(event["output"]):
+                break
+            events.append(event)
+            partial = _PARTIAL.match(event["output"])
+            if not partial or int(partial[1]) <= offset:
+                break
+            offset = int(partial[1])
+
+
+def _proposal_path(events: list[dict]) -> str:
+    for event in events:
+        if event["saved"]:
+            path = _artifact_path(event["path"])
+            if path is not None:
+                return path
+    return ""
+
+
+def _draft_files(task: Task, events: list[dict], previous: list[dict], *, fund_proposal: bool) -> list[dict]:
+    if fund_proposal:
+        proposal = _proposal_path(events)
+        written = [proposal] if proposal else []
+    else:
+        written = [event["path"] for event in events if event["saved"]]
     if not written:
         return []
-    files = capture_stage_artifacts(task.assignee, list(dict.fromkeys(written + [entry["path"] for entry in previous])))
+    previous_paths = [] if fund_proposal else [entry["path"] for entry in previous]
+    files = capture_stage_artifacts(task.assignee, list(dict.fromkeys(written + previous_paths)))
     readable = [entry for entry in files if entry.get("content", "").strip()]
+    if fund_proposal:
+        before = {entry["sha256"] for entry in previous}
+        return readable if any(entry["sha256"] not in before for entry in readable) else []
     before = {(entry["path"], entry["sha256"]) for entry in previous}
     return readable if any((entry["path"], entry["sha256"]) not in before for entry in readable) else []
 
 
-def _source_ready(events: list[dict]) -> bool:
-    return any(event["name"] == "fetch_url" and web_sources.has_source_text(event["output"]) for event in events)
+def _topic_words(text: str) -> set[str]:
+    return {word for word in re.findall(r"[^\W_]+", unquote(text).casefold())
+            if len(word) > 1 and not word.isdecimal() and word not in _SEARCH_STOP_WORDS}
 
 
-def _retrieved_source_text(events: list[dict]) -> str:
+def _topic_score(terms: set[str], text: str) -> int:
+    words = _topic_words(text)
+    folded = unquote(text).casefold()
+    return sum(term in words or (not term.isascii() and term in folded) for term in terms)
+
+
+def _draft_source_terms(state: dict) -> set[str]:
+    if state.get("fund_proposal") or state.get("requested_source"):
+        return set()
+    return _topic_words(state.get("search_query", ""))
+
+
+def _is_source(event: dict, terms: set[str] | None) -> bool:
+    return (event["name"] == "fetch_url" and web_sources.has_source_text(event["output"])
+            and (not terms or _topic_score(terms, event["output"]) > 0))
+
+
+def _source_ready(events: list[dict], terms: set[str] | None = None) -> bool:
+    return any(_is_source(event, terms) for event in events)
+
+
+def _retrieved_source_text(events: list[dict], terms: set[str] | None = None) -> str:
     pages = {
         event["output"].splitlines()[0]: event["output"]
         for event in events
-        if event["name"] == "fetch_url" and web_sources.has_source_text(event["output"])
+        if _is_source(event, terms)
     }
     return "\n\n".join(reversed(pages.values()))
 
@@ -251,7 +340,7 @@ def _finish_draft(room_id: str, task: Task, context: str, tools: tuple[str, ...]
     artifacts = state["stage_artifacts"]
     previous = artifacts.get(task.id, [])
     writers = tuple(tool for tool in tools if tool in {"write_file", "append_file"})
-    source_text = _retrieved_source_text(events)
+    source_text = _retrieved_source_text(events, _draft_source_terms(state))
     file_text = "\n\n".join(event["output"] for event in events if event["name"] == "read_file")
     evidence = f"{handoff}\n\nRetrieved source text\n{source_text[:14500]}\n\nFiles already read\n{file_text[-4000:]}"
     fund = state.get("fund_proposal") is True
@@ -262,9 +351,15 @@ def _finish_draft(room_id: str, task: Task, context: str, tools: tuple[str, ...]
     for _ in range(DRAFT_WRITE_ATTEMPTS):
         if orch._stopped(room_id):
             return None
-        files = _draft_files(task, events, previous)
+        files = _draft_files(task, events, previous, fund_proposal=fund)
         if files:
-            instruction = "Reply with the saved paths once all requested versions are ready. Save any remaining sections if needed."
+            if fund:
+                instruction = (
+                    f"The proposal is saved at {files[0]['path']}. "
+                    "Finish any missing sections in this file, then reply with the saved path."
+                )
+            else:
+                instruction = "Reply with the saved paths once all requested versions are ready. Save any remaining sections if needed."
             schema = ""
         elif writers:
             instruction = (
@@ -293,7 +388,7 @@ def _finish_draft(room_id: str, task: Task, context: str, tools: tuple[str, ...]
             _pause(room_id, task.assignee, str(action["question"]), task.id)
             return None
         if kind == "tool" and action.get("name") in writers:
-            event, note = _tool(room_id, task, DRAFT, action, {}, events)
+            event, note = _tool(room_id, task, DRAFT, action, {}, events, fund_proposal=fund)
             if event is not None:
                 events.append(event)
                 orch._save(room_id, state)
@@ -304,7 +399,7 @@ def _finish_draft(room_id: str, task: Task, context: str, tools: tuple[str, ...]
         if not orch._text(action).strip():
             structured = False
         note = "\nThe previous response saved no file. Return a complete JSON action from the listed tools."
-    files = _draft_files(task, events, previous)
+    files = _draft_files(task, events, previous, fund_proposal=fund)
     if files:
         artifacts[task.id] = files
         return {"type": "reply", "content": "Saved the report for independent fact-checking."}
@@ -327,12 +422,15 @@ def _review_result(action: dict) -> dict | None:
 def _finish_review(room_id: str, task: Task, context: str, handoff: str, paths: set[str], state: dict) -> dict | None:
     state.pop("review_retry_task", None)
     events = state["events"][task.id]
-    draft = "\n\n".join(
-        f'{event["path"]} (offset {event["offset"]})\n{event["output"]}'
-        for event in events if event["name"] == "read_file" and event["path"] in paths
-    )
+    if state.get("fund_proposal"):
+        draft = _handoff_text(events, paths)
+    else:
+        draft = "\n\n".join(
+            f'{event["path"]} (offset {event["offset"]})\n{event["output"]}'
+            for event in events if event["name"] == "read_file" and event["path"] in paths
+        )[:26000]
     sources = _retrieved_source_text(events)
-    evidence = f"{handoff}\n\nCurrent draft as read\n{draft[:26000]}\n\nSources independently opened\n{sources[:14500]}"
+    evidence = f"{handoff}\n\nCurrent draft as read\n{draft}\n\nSources independently opened\n{sources[:14500]}"
     instruction = (
         f"{context}\nGive the independent verdict from the current draft and the evidence already read. "
         "A passing verdict needs a concrete finding about what the evidence supports. "
@@ -358,24 +456,30 @@ def _finish_review(room_id: str, task: Task, context: str, handoff: str, paths: 
             return None
     state["review_retry_task"] = task.id
     orch._save(room_id, state)
+    review_name = "risk review" if state.get("fund_proposal") else "fact-check"
     _pause(room_id, task.assignee,
-           "The draft and source evidence are saved. Reply retry to continue this fact-check, or stop to end the task.",
+           f"The draft and source evidence are saved. Reply retry to continue this {review_name}, or stop to end the task.",
            task.id)
     return None
 
 
-def _first_lookup(room_id: str, query: str, tools: tuple[str, ...]) -> dict | None:
+def _requested_url(room_id: str) -> str:
     request = next((message.content for message in reversed(list_messages(room_id))
                     if message.sender.kind == "human" and message.kind != "answer"), "")
     link = re.search(r'https?://[^\s<>{}\[\]"\x60]+', request, re.I)
+    return link[0].rstrip(").,;") if link else ""
+
+
+def _first_lookup(room_id: str, query: str, tools: tuple[str, ...], source_url: str = "") -> dict | None:
+    link = _requested_url(room_id) or source_url
     if link and "fetch_url" in tools:
-        return {"type": "tool", "name": "fetch_url", "args": {"url": link[0].rstrip(").,;")}}
+        return {"type": "tool", "name": "fetch_url", "args": {"url": link}}
     if query and "search" in tools:
         return {"type": "tool", "name": "search", "args": {"query": query}}
     return None
 
 
-def _result_to_open(events: list[dict]) -> str:
+def _result_to_open(events: list[dict], topic: set[str] | None = None) -> str:
     last_lookup = next((event for event in reversed(events) if event["name"] in {"search", "fetch_url"}), None)
     links = web_sources.discovery_links(last_lookup["output"]) if last_lookup else []
     if not links:
@@ -389,24 +493,24 @@ def _result_to_open(events: list[dict]) -> str:
                 opened.add(event["output"].splitlines()[0].removeprefix("Source: ").split("#", 1)[0])
     last_search = next((event for event in reversed(events) if event["name"] == "search"), None)
     query = str(json.loads(last_search["key"][1]).get("query", "")) if last_search else ""
-    terms = {word for word in re.findall(r"[^\W_]+", query.casefold()) if not word.isdecimal()}
+    terms = topic or _topic_words(query)
     candidates = [(title, url) for title, url in links if url.split("#", 1)[0] not in opened]
-    best = max(candidates, default=("", ""), key=lambda link: len(
-        terms.intersection(re.findall(r"[^\W_]+", unquote(" ".join(link)).casefold())),
-    ))
-    return best[1]
+    ranked = ((_topic_score(terms, f"{title} {url}"), url) for title, url in candidates)
+    score, url = max(ranked, key=lambda result: result[0], default=(0, ""))
+    return url if not topic or score else ""
 
 
 def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: str, state: dict) -> dict | None:
     artifacts = state["stage_artifacts"]
     events = state["events"].setdefault(task.id, [])
     fund = state.get("fund_proposal") is True
+    fund_review = fund and stage_id == CHECK
     inputs = dispatcher.inputs_for(task.id)
     if stage_id == EDIT:
         inputs += dispatcher.inputs_for(inputs[0].id)
     paths: set[str] = set()
     handoff = prepare_stage_inputs(room_id, task, inputs, artifacts, received_paths=paths)
-    if fund and stage_id == CHECK:
+    if fund_review:
         source_text = _retrieved_source_text(state["events"].get(inputs[0].id, []))
         handoff += "\n\nPublic source text retrieved by the Research Analyst\n"
         handoff += source_text[:14500] or "No public source text was verified by the Analyst."
@@ -422,30 +526,56 @@ def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: s
     if web:
         allowed.update(("search", "fetch_url"))
     tools = tuple(name for name in load_profile(task.assignee).tools if name in allowed)
+    if (stage_id == EDIT or fund_review) and "read_file" in tools:
+        _read_handoff(room_id, task, stage_id, expected_paths, events)
+        orch._save(room_id, state)
+    if fund_review and _read_all(events, paths):
+        return _finish_review(room_id, task, task.goal, handoff, paths, state)
+    topic = _draft_source_terms(state) if stage_id == DRAFT else set()
+    newsroom_research = stage_id == DRAFT and web and not fund
     first_lookup = None
     if stage_id == DRAFT and web:
         query = state.get("search_query") or dispatcher.snapshot().parent.goal
-        first_lookup = _first_lookup(room_id, query, tools)
+        first_lookup = _first_lookup(room_id, query, tools, state.get("source_url", "") if not fund else "")
+        if newsroom_research and not events and first_lookup and first_lookup["name"] == "fetch_url":
+            event, _ = _tool(room_id, task, DRAFT, first_lookup, expected_paths, events)
+            if event is not None:
+                events.append(event)
+                orch._save(room_id, state)
     context = f"{task.goal}\nLocal date for relative dates: {date.today().isoformat()}."
     if stage_id == DRAFT and state.get("revision"):
         names = ", ".join(entry["path"] for entry in artifacts.get(task.id, []))
         findings = "Risk review findings" if fund else "Fact-check findings"
         context += f"\nRevise these draft files: {names}\n{findings}: {state['revision']}"
+        if fund:
+            context += (
+                "\nApply the requested corrections to the saved proposal and keep the complete client introduction. "
+                "Reconcile the final figures and remove working notes before saving."
+            )
+            previous_text = "\n\n".join(entry["content"] for entry in artifacts.get(task.id, []) if "content" in entry)
+            if previous_text:
+                handoff += "\n\nProposal to revise\n" + previous_text[:12000]
     draft_context = context
     if web:
         if stage_id == CHECK:
             context += "\nOpen the specific pages cited in the current draft. Use search when a citation needs corroboration or an accessible copy."
         else:
-            context += "\nOpen relevant search results and follow specific source links from any index."
-    if stage_id != DRAFT:
+            context += (
+                "\nOpen relevant search results and follow specific links from any index. If results are off-topic, "
+                "try a focused query or open a known official publication or research index. "
+                "Use the listed lookup tools for these retries before asking the requester for a source."
+            )
+    if stage_id == EDIT:
+        context += "\nUse the current handoff text provided below and return the final handoff note."
+    elif stage_id == CHECK:
         context += "\nRead the current handoff, following the displayed offsets until each file is complete."
     note = ""
     structured = True
     for step in range(LIMITS[stage_id]):
         if orch._stopped(room_id):
             return None
-        sources_ready = not web or _source_ready(events)
-        next_url = _result_to_open(events) if stage_id == DRAFT and not sources_ready and "fetch_url" in tools else ""
+        sources_ready = not web or _source_ready(events, topic)
+        next_url = _result_to_open(events, topic) if stage_id == DRAFT and not sources_ready and "fetch_url" in tools else ""
         lookup_attempted = any(event["name"] in {"search", "fetch_url"} for event in events)
         if fund and lookup_attempted and not next_url:
             sources_ready = True
@@ -456,7 +586,10 @@ def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: s
         if can_finish_review and (step >= LIMITS[CHECK] - 2 or state.get("review_retry_task") == task.id):
             return _finish_review(room_id, task, task.goal, handoff, paths, state)
         prompt = context + note
-        available = tools
+        available = (
+            tuple(name for name in tools if name not in {"write_file", "append_file"})
+            if newsroom_research and not sources_ready else tools
+        )
         fallback = None
         if next_url:
             prompt += (
@@ -473,13 +606,19 @@ def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: s
                 "\nSave the full simulated proposal once its assumptions and rationale are clear. "
                 "Describe what the public lookup verified and what remains illustrative."
             )
+            saved_proposal = _proposal_path(events)
+            if saved_proposal:
+                prompt += f"\nKeep the proposal and its client introduction in {saved_proposal}."
         elif stage_id == DRAFT and web and sources_ready:
             prompt += "\nUse a retrieved article for the draft once it covers the requested story. Open more pages for essential missing evidence."
         elif can_finish_review:
             prompt += "\nRecord your verdict now if the current draft and source evidence are sufficient."
-        evidence = "\n\n".join(f'{event["name"]} {event["path"]}\n{event["output"]}' for event in events)
+        if fund and stage_id == EDIT:
+            evidence = _handoff_text(events, paths)
+        else:
+            evidence = "\n\n".join(f'{event["name"]} {event["path"]}\n{event["output"]}' for event in events)[-14500:]
         action = _ask_model(room_id, task.assignee, prompt, task_id=task.id,
-                            tools=available, evidence=handoff + "\n" + evidence[-14500:], json_response=structured,
+                            tools=available, evidence=handoff + "\n" + evidence, json_response=structured,
                             recover_fund_write=fund and stage_id == DRAFT)
         if orch._stopped(room_id):
             return None
@@ -499,9 +638,9 @@ def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: s
                     return _finish_review(room_id, task, task.goal, handoff, paths, state)
                 note = "\nUse a listed tool or record the required verdict."
                 continue
-            event, note = _tool(room_id, task, stage_id, action, expected_paths, events)
+            event, note = _tool(room_id, task, stage_id, action, expected_paths, events, fund_proposal=fund)
             if event is None and fallback and action != fallback:
-                event, note = _tool(room_id, task, stage_id, fallback, expected_paths, events)
+                event, note = _tool(room_id, task, stage_id, fallback, expected_paths, events, fund_proposal=fund)
             if event is not None:
                 events.append(event)
                 orch._save(room_id, state)
@@ -518,25 +657,27 @@ def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: s
         if stage_id == EDIT and kind == "reply" and read and result:
             return {"type": "reply", "content": result}
         if stage_id == DRAFT and kind == "reply" and sources_ready:
-            files = _draft_files(task, events, artifacts.get(task.id, []))
+            files = _draft_files(task, events, artifacts.get(task.id, []), fund_proposal=fund)
             if files:
                 artifacts[task.id] = files
                 return {"type": "reply", "content": result or "Saved the report for independent fact-checking."}
             return _finish_draft(room_id, task, draft_context, tools, handoff, state)
         note = "\nFinish the required source and file checks before reporting the result."
     if stage_id == DRAFT and (
-        not web or _source_ready(events) or (fund and any(event["name"] in {"search", "fetch_url"} for event in events))
+        not web or _source_ready(events, topic) or (fund and any(event["name"] in {"search", "fetch_url"} for event in events))
     ):
         return _finish_draft(room_id, task, draft_context, tools, handoff, state)
     if stage_id == CHECK and _read_all(events, paths) and (not web or _source_ready(events)):
         return _finish_review(room_id, task, task.goal, handoff, paths, state)
     if stage_id == EDIT and _read_all(events, paths):
         return {"type": "reply", "content": "The checked report is ready for delivery."}
-    if stage_id == DRAFT and web and not _source_ready(events):
+    if stage_id == DRAFT and web and not _source_ready(events, topic):
         reason = ("The Reporter did not run a valid source lookup."
                   if not any(event["name"] in {"search", "fetch_url"} for event in events)
-                  else "The sources tried by the Reporter did not provide usable page text.")
+                  else "The sources opened by the Reporter did not provide usable page text for this topic.")
         return {"type": "incomplete", "content": reason}
+    if fund_review:
+        return {"type": "incomplete", "content": "Risk review could not read the complete current proposal."}
     return {"type": "incomplete", "content": {
         DRAFT: "No report was saved by the Reporter.",
         CHECK: "Fact-checking ended without a completed verdict on the current report.",
@@ -545,7 +686,7 @@ def _run_stage(room_id: str, dispatcher: TaskDispatcher, task: Task, stage_id: s
 
 
 def _tool(room_id: str, task: Task, stage_id: str, action: dict, paths: dict[str, str],
-          events: list[dict]) -> tuple[dict | None, str]:
+          events: list[dict], *, fund_proposal: bool = False) -> tuple[dict | None, str]:
     name = action["name"]
     args = action.get("args")
     if not isinstance(args, dict):
@@ -556,6 +697,13 @@ def _tool(room_id: str, task: Task, stage_id: str, action: dict, paths: dict[str
         if not isinstance(value, str) or not value.strip():
             return None, f"\nProvide a non-empty {argument} for {name}."
     path = str(args.get("path", ""))
+    if fund_proposal and stage_id == DRAFT and name in {"write_file", "append_file"}:
+        proposal = _artifact_path(path)
+        if proposal is None:
+            return None, "\nSave the proposal to a regular file in your workspace."
+        current = _proposal_path(events)
+        if current and os.path.normcase(current) != os.path.normcase(proposal):
+            return None, f"\nContinue the current proposal at {current}. Put the remaining sections in that file."
     if name == "read_file" and stage_id != DRAFT:
         path = paths.get(os.path.normcase(os.path.normpath(path)), "")
         if not path:

@@ -165,7 +165,8 @@ def _begin_group(room_id: str) -> None:
     }
     if plan.get("fund_proposal") is True:
         state.update(fund_proposal=True, review_passed=False, stage_artifacts={}, events={},
-                     use_web_sources=plan["use_web_sources"], search_query=plan["search_query"])
+                     use_web_sources=plan["use_web_sources"], search_query=plan["search_query"],
+                     revision="", revision_count=0)
     _save(room_id, state)
     _emit(room_id, coordinator, "task", str(plan.get("summary") or ""), group.parent.id)
     if state.get("fund_proposal"):
