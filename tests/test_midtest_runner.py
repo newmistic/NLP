@@ -96,6 +96,8 @@ def _delivery_actions(version):
     return [
         _plan(),
         {"type": "tool", "name": "write_file", "args": {"path": "app.py", "content": f"version = {version}\n"}},
+        {"type": "tool", "name": "write_file",
+         "args": {"path": "USAGE.md", "content": "Run `python app.py` from this directory.\n"}},
         {"type": "reply", "content": f"Fixture version {version} saved"},
         {"type": "review", "passed": True, "content": "Fixture checked"},
     ]
@@ -123,10 +125,15 @@ def test_paired_run_exports_same_room_dialogue_and_task_specific_artifact_versio
     for version, row in enumerate(rows, start=1):
         report = json.loads((tmp_path / row["workflow_report"]).read_text(encoding="utf-8"))
         assert report["request_id"] == original[version - 1]["id"]
-        artifact, = row["artifacts"]
-        copied = (tmp_path / artifact["snapshot"]).read_bytes()
-        assert copied == f"version = {version}{os.linesep}".encode()
-        assert artifact["sha256"] == hashlib.sha256(copied).hexdigest()
+        expected = {
+            "app.py": f"version = {version}{os.linesep}",
+            "USAGE.md": f"Run `python app.py` from this directory.{os.linesep}",
+        }
+        assert {artifact["path"] for artifact in row["artifacts"]} == expected.keys()
+        for artifact in row["artifacts"]:
+            copied = (tmp_path / artifact["snapshot"]).read_bytes()
+            assert copied == expected[artifact["path"]].encode()
+            assert artifact["sha256"] == hashlib.sha256(copied).hexdigest()
     assert (workspace("agent:dev") / "app.py").read_text(encoding="utf-8") == "version = 2\n"
 
 
