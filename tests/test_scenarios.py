@@ -36,12 +36,12 @@ def test_course_scenario_tool_permissions():
         "qa": ("list_files", "read_file", "write_file", "edit_file", "run_python", "run_tests"),
         "release": ("list_files", "read_file", "write_file", "edit_file"),
         "chief_editor": ("list_files", "read_file"),
-        "reporter": ("search", "fetch_url", "list_files", "read_file", "write_file", "append_file"),
+        "reporter": ("search", "fetch_url", "list_files", "read_file", "write_file", "append_file", "edit_file"),
         "fact_checker": ("search", "fetch_url", "list_files", "read_file", "write_file"),
         "editor": ("list_files", "read_file", "write_file", "edit_file"),
         "fund_manager": ("list_files", "read_file"),
-        "research": ("search", "fetch_url", "list_files", "read_file", "write_file", "append_file"),
-        "risk": ("list_files", "read_file", "write_file"),
+        "research": ("search", "fetch_url", "list_files", "read_file", "write_file", "append_file", "edit_file"),
+        "risk": ("fetch_url", "list_files", "read_file", "write_file", "edit_file", "run_python"),
         "marketing": ("list_files", "read_file", "write_file", "edit_file"),
     }
     assert {role: load_profile(f"agent:{role}").tools for role in expected} == expected

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 import urllib.parse
 import urllib.request
@@ -20,6 +21,7 @@ _CONTENT_SECTIONS = {"announcements", "articles", "blog", "events", "news", "new
                      "press-releases", "publications", "releases", "stories", "updates"}
 _INDEX_PAGES = _CONTENT_SECTIONS | {"archive", "calendar", "index", "list", "listing", "search"}
 _PAGE_LINKS = "\n\nLinks on this page:\n"
+_METADATA_NOTE = "Bibliographic metadata, not the full article text."
 _MEDIA_SUFFIXES = (".gif", ".jpg", ".jpeg", ".mp4", ".png", ".svg", ".webm", ".webp")
 _NON_CONTENT = re.compile(
     r"<(script|style|noscript|nav|footer|aside|form|svg)\b[^>]*>.*?</\1\s*>", re.I | re.S,
@@ -118,7 +120,8 @@ def discovery_links(output: str) -> list[tuple[str, str]]:
 
 
 def has_source_text(output: str) -> bool:
-    return output.startswith("Source: ") and _PAGE_LINKS not in output and bool(output.partition("\n\n")[2].strip())
+    return (output.startswith("Source: ") and _PAGE_LINKS not in output and _METADATA_NOTE not in output
+            and bool(output.partition("\n\n")[2].strip()))
 
 
 def _page_links(links: list[tuple[str, str]], base: str) -> list[tuple[str, str]]:
@@ -143,6 +146,31 @@ def _article_preview(text: str) -> str:
     return prefix.rsplit(" ", 1)[0] + notice
 
 
+def _relevant_links(links: list[tuple[str, str]], query: str) -> list[tuple[str, str]]:
+    def words(value):
+        return {word.rstrip('s') if len(word) > 4 else word
+                for word in re.findall(r'[a-z0-9]+|[\u4e00-\u9fff]{2}', value.casefold()) if len(word) > 1}
+
+    domain_pattern = r'(?<!\S)site:([a-z0-9.-]+)'
+    domains = re.findall(domain_pattern, query.casefold())
+    if domains:
+        links = [(title, url) for title, url in links
+                 if any((host := urllib.parse.urlsplit(url).hostname or '') == domain
+                        or host.endswith('.' + domain) for domain in domains)]
+    terms = words(re.sub(domain_pattern, '', query.casefold())) - {'the', 'and', 'for', 'with', 'site', 'official', 'new', 'search',
+                            'http', 'https', 'www', 'com', 'org', 'edu', 'html'}
+    specific = {term for term in terms
+                if term not in {'ai', 'research', 'news', 'latest', 'recent', 'study', 'studie', 'paper'}
+                and not re.fullmatch(r'20\d{2}', term)}
+    if specific:
+        terms = specific
+    # A single common word in a long query is not enough to establish relevance.
+    # Site-restricted and short queries can still match a single specific term.
+    minimum = 1 if domains else min(3, max(1, (len(terms) + 2) // 3))
+    return [(title, url) for title, url in links
+            if not terms or len(terms & words(title + ' ' + url)) >= minimum]
+
+
 def search(query: str) -> str:
     if not query.strip():
         return "Missing a search query"
@@ -152,26 +180,46 @@ def search(query: str) -> str:
         page, base, _ = _download(url, timeout=8)
         parser = _Links(base, "result__a")
         parser.feed(page)
-        results = _result_lines(parser.links)
+        results = _result_lines(_relevant_links(parser.links, query))
         if results:
             return "Search results:\n" + results
         errors.append("DuckDuckGo returned no readable result links")
     except (OSError, ValueError) as exc:
         errors.append(f"DuckDuckGo: {exc}")
     try:
-        parameters = urllib.parse.urlencode({"q": query.strip(), "format": "rss"})
+        parameters = urllib.parse.urlencode({"q": query.strip(), "format": "rss", "setlang": "en", "mkt": "en-US"})
         page, _, _ = _download(f"{_SEARCH_RSS}?{parameters}", timeout=8)
         feeds = ElementTree.fromstring(page).findall("./channel/item")
-        results = _result_lines([
+        results = _result_lines(_relevant_links([
             (_plain(item.findtext("title", "")), url)
             for item in feeds
             if _http_url(url := item.findtext("link", "").strip())
-        ])
+        ], query))
         if results:
             return "Search results:\n" + results
         errors.append("Bing returned no result links")
     except (OSError, ValueError, ElementTree.ParseError) as exc:
         errors.append(f"Bing: {exc}")
+    if not re.search(r'(?<!\S)site:', query, re.I):
+        try:
+            parameters = urllib.parse.urlencode({'query.bibliographic': query.strip(), 'rows': 5,
+                                                 'select': 'title,DOI'})
+            page, _, _ = _download('https://api.crossref.org/works?' + parameters, timeout=8)
+            items = json.loads(page)['message']['items']
+            links = []
+            for item in items:
+                titles, doi = item.get('title'), item.get('DOI')
+                if isinstance(titles, list) and titles and isinstance(titles[0], str) and isinstance(doi, str):
+                    links.append((_plain(titles[0]), 'https://api.crossref.org/works/'
+                                  + urllib.parse.quote(doi, safe='')))
+            results = _result_lines(_relevant_links(links, query))
+            if results:
+                return ('Search results:\n' + results
+                        + '\nScholarly metadata fallback. Open records to check dates, abstracts and publisher links; '
+                          'metadata does not establish that a full paper was read or peer-reviewed.')
+            errors.append('Crossref returned no relevant records')
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f'Crossref: {exc}')
     return "No usable search results. " + ". ".join(errors)
 
 
@@ -184,6 +232,19 @@ def fetch(url: str) -> str:
         page, final_url, media_type = _download(url.strip(), timeout=15)
     except (OSError, ValueError) as exc:
         return f"Fetch failed: {exc}"
+    if media_type == 'application/json' and urllib.parse.urlsplit(final_url).hostname == 'api.crossref.org':
+        try:
+            record = json.loads(page)['message']
+            fields = {key: record[key] for key in ('title', 'DOI', 'URL', 'type', 'published',
+                       'container-title', 'publisher', 'abstract', 'link', 'relation', 'update-to') if key in record}
+            if not fields:
+                return 'Page had no readable metadata'
+            if isinstance(fields.get('abstract'), str):
+                fields['abstract'] = _plain(fields['abstract'])
+            text = json.dumps(fields, ensure_ascii=False, indent=2)
+            return f'Source: {final_url}\n\n{_METADATA_NOTE}\n{_article_preview(text)}'
+        except (ValueError, KeyError, TypeError):
+            return 'Fetch failed: invalid bibliographic metadata'
     if media_type == "text/plain":
         text = " ".join(page.split())
         return f"Source: {final_url}\n\n{_article_preview(text)}" if text else "Page had no readable text"

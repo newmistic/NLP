@@ -15,6 +15,8 @@ from src.tools import ExecutionResult
 
 @pytest.fixture
 def course_rooms(tmp_path, monkeypatch):
+    # Explicitly exercise the optional legacy workflow implementation.
+    monkeypatch.setenv("NLP_LEGACY_SCENE_WORKFLOWS", "1")
     human = Member(id="human:yan", kind="human", name="yan")
     store.set_data_root(tmp_path / "rooms")
     set_agent_root(tmp_path / "agents")
@@ -500,7 +502,9 @@ def test_fund_team_reviews_the_saved_revision_before_release(course_rooms, revie
     def read_proposal(content):
         def action(messages):
             root = workspace("agent:risk")
-            file, = (root / "handoff").rglob("proposal.md")
+            candidates = [file for file in (root / "handoff").rglob("proposal.md")
+                          if file.read_text(encoding="utf-8") == content]
+            file, = candidates
             assert file.read_text(encoding="utf-8") == content
             path = file.relative_to(root).as_posix()
             assert path in messages[-1]["content"]

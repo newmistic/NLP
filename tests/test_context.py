@@ -48,6 +48,7 @@ def test_tool_prompt_explains_only_permitted_arguments():
     assert '- edit_file: {"path":' in system
     assert '"old":"必须精确匹配的原文，必填且不能为空"' in system
     assert "- search:" not in system
+    assert '{"type":"reply","content":"给页面上的人看的英文","artifacts":["result.md"]}' in system
     planner = build("agent:planner", "room_private_planner", "coordinate")
     assert "工具参数格式：\n无" in planner[0]["content"]
 
@@ -87,6 +88,14 @@ def test_hard_budget_and_current_request_survives_tool_flood():
     assert "可用工具" in prompt[0]["content"]
     with pytest.raises(ValueError, match="budget"):
         build(AGENT, ROOM, "Z" * 20000, max_chars=5000)
+
+
+def test_followup_chat_keeps_the_original_task_as_the_request_anchor():
+    post_message(ROOM, HUMAN, 'task', 'Produce the requested analysis with cited evidence.')
+    post_message(ROOM, HUMAN, 'chat', 'Resume the interrupted check without rewriting the files.')
+    text = build(AGENT, ROOM, 'Verify the saved result.')[1]['content']
+    assert '原始任务：\nProduce the requested analysis with cited evidence.' in text
+    assert '当前人的请求：\nResume the interrupted check without rewriting the files.' in text
 
 
 def test_catalog_then_explicit_body_only():
@@ -175,3 +184,14 @@ def test_large_accumulated_tool_outputs_are_trimmed_not_current_instruction():
     assert sum(len(m["content"]) for m in prompt) <= 5000
     assert "CURRENT TASK" in prompt[1]["content"]
     assert "LATEST RESULT" in prompt[1]["content"]
+
+
+def test_multi_format_review_can_retain_source_and_final_files_within_a_larger_budget():
+    evidence = 'PRIMARY SOURCE\n' + 'S' * 10000 + '\nFINAL FORMAT\n' + 'F' * 10000
+    prompt = build(AGENT, ROOM, 'Compare the final formats against the source.',
+                   observations=evidence, max_chars=32000, observation_limit=24000)
+    assert sum(len(message['content']) for message in prompt) <= 32000
+    assert 'PRIMARY SOURCE' in prompt[1]['content']
+    assert 'FINAL FORMAT' in prompt[1]['content']
+    hidden = build(AGENT, ROOM, 'Answer the question.', observations='PRIVATE OLD OUTPUT', observation_limit=0)
+    assert 'PRIVATE OLD OUTPUT' not in str(hidden)

@@ -57,7 +57,7 @@ def test_page_private_group_and_pause(tmp_path: Path):
         app.chat_input[0].set_value(message).run(timeout=30)
         assert not app.exception
         transcript, = app.get("html")
-        assert not transcript.proto.unsafe_allow_javascript
+        assert not getattr(transcript.proto, "unsafe_allow_javascript", False)
         assert f'<span class="src">{html.escape(message)}</span>' in transcript.proto.body
         assert transcript.proto.body.count('class="msg mine"') == 1
         assert '<span class="src">Got it</span>' in transcript.proto.body

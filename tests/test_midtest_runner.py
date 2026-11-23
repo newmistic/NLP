@@ -157,6 +157,28 @@ def test_missing_human_answer_saves_partial_evidence_without_approving(
     assert not (tmp_path / "software" / "artifacts").exists()
 
 
+def test_preferences_are_separate_from_original_teacher_tasks(test_runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrator, "handle_turn", lambda *_: None)
+    preference = "Use a local browser page with three rooms."
+    run_midtest.run_scenario(test_runtime, tmp_path, Member("human:evaluation", "human", "Requester"),
+                             preferences=preference)
+    evidence = json.loads((tmp_path / "software" / "evidence.json").read_text(encoding="utf-8"))
+    human = [m for m in evidence["dialogue"] if m["sender"]["kind"] == "human"]
+    assert human[0]["kind"] == "chat" and human[0]["content"] == preference
+    assert [m["content"] for m in human if m["kind"] == "task"] == [t.text for t in test_runtime.tasks]
+
+
+def test_fallback_evidence_still_checks_required_html_output(test_runtime, tmp_path, monkeypatch):
+    first = replace(test_runtime.tasks[0], verify_slides=True)
+    scenario = replace(test_runtime, tasks=(first,))
+    actions = iter(_delivery_actions(1))
+    llm.set_complete(lambda _: json.dumps(next(actions)))
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    row, = run_midtest.run_scenario(scenario, tmp_path, Member("human:evaluation", "human", "Requester"))
+    assert row["workflow_success"] is True
+    assert row["independent_checks"]["html_slides"]["status"] == "failed"
+
+
 @pytest.mark.parametrize(("verify_slides", "skill_id", "checks_expected"), [
     (False, "code_task", False),
     (True, "code_task", True),

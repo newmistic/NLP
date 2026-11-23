@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -14,6 +15,18 @@ from src.models import Message, Room, Task
 _root: Path | None = None
 _guard = threading.Lock()
 _room_locks: dict[str, threading.Lock] = {}
+
+
+def _replace(temporary: Path, destination: Path) -> None:
+    for attempt in range(8):
+        try:
+            temporary.replace(destination)
+            return
+        except PermissionError as exc:
+            # Windows readers and indexers can briefly hold the destination open.
+            if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 7:
+                raise
+            time.sleep(0.02 * 2 ** attempt)
 
 
 def set_data_root(path: Path | None) -> None:
@@ -55,7 +68,7 @@ def save_room(room: Room) -> None:
     payload = json.dumps(room.to_dict(), ensure_ascii=False, indent=2)
     temporary = directory / "room.json.tmp"
     temporary.write_text(payload, encoding="utf-8")
-    temporary.replace(directory / "room.json")
+    _replace(temporary, directory / "room.json")
 
 
 def append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -97,7 +110,7 @@ def save_messages(room_id: str, messages: list[Message]) -> None:
     payload = "".join(json.dumps(message.to_dict(), ensure_ascii=False) + "\n" for message in messages)
     temporary = path.with_suffix(".jsonl.tmp")
     temporary.write_text(payload, encoding="utf-8")
-    temporary.replace(path)
+    _replace(temporary, path)
 
 
 def load_tasks(room_id: str) -> list[Task]:
@@ -112,4 +125,4 @@ def save_tasks(room_id: str, tasks: list[Task]) -> None:
     )
     temporary = path.with_suffix(".jsonl.tmp")
     temporary.write_text(payload, encoding="utf-8")
-    temporary.replace(path)
+    _replace(temporary, path)

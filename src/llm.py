@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import http.client
 import os
+import socket
+import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,6 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 _override: Callable[[list[dict[str, str]]], str] | None = None
+REQUEST_TIMEOUT_SECONDS = 120.0
+MAX_OUTPUT_TOKENS = 4096
 
 
 class LLMError(Exception):
@@ -133,7 +140,8 @@ def iter_content(
             yield text
         return
     label, api_key, base, model = _active()
-    params = {"model": model, "messages": messages, "temperature": 0.3, "stream": True}
+    params = {"model": model, "messages": messages, "temperature": 0.3, "stream": True,
+              "max_tokens": MAX_OUTPUT_TOKENS}
     if json_response and label == "DeepSeek" and urllib.parse.urlsplit(base).hostname == "api.deepseek.com":
         params.update(response_format={"type": "json_object"}, max_tokens=12000)
     payload = json.dumps(params, ensure_ascii=False).encode("utf-8")
@@ -146,14 +154,65 @@ def iter_content(
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            yield from _read_stream(response, stop)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise LLMError(f"{label} request failed: {exc.code} {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise LLMError(f"Could not reach {label}: {exc.reason}") from exc
+    deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+    for attempt in range(3):
+        if stop is not None and stop():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LLMError(f"{label} request exceeded its total time limit")
+        emitted = False
+        meaningful = False
+        expired = threading.Event()
+        try:
+            with urllib.request.urlopen(request, timeout=min(60, remaining)) as response:
+                def abort(response=response, expired=expired):
+                    expired.set()
+                    fp = getattr(response, "fp", None)
+                    sock = getattr(getattr(fp, "raw", None), "_sock", None)
+                    if sock is not None:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            response.close()
+                        except (OSError, ValueError):
+                            pass
+
+                timer = threading.Timer(max(0, deadline - time.monotonic()), abort)
+                timer.daemon = True
+                timer.start()
+                try:
+                    for piece in _read_stream(response, stop):
+                        if expired.is_set() or time.monotonic() >= deadline:
+                            raise LLMError(f"{label} request exceeded its total time limit")
+                        emitted = True
+                        meaningful = meaningful or bool(piece.strip())
+                        yield piece
+                    if expired.is_set() or time.monotonic() >= deadline:
+                        raise LLMError(f"{label} request exceeded its total time limit")
+                    if not meaningful and not (stop is not None and stop()):
+                        raise LLMError("The model returned empty content")
+                    return
+                finally:
+                    timer.cancel()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(300).decode("utf-8", errors="replace")
+            if emitted or attempt == 2 or exc.code not in {429, 502, 503, 504}:
+                raise LLMError(f"{label} request failed: {exc.code} {detail}") from exc
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException, AttributeError) as exc:
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise LLMError(f"{label} request exceeded its total time limit") from exc
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            transient = isinstance(reason, (TimeoutError, ConnectionError, ssl.SSLEOFError, http.client.IncompleteRead))
+            if emitted or attempt == 2 or not transient:
+                raise LLMError(f"Could not reach {label}: {reason}") from exc
+        delay = min(2 ** attempt, max(0, deadline - time.monotonic()))
+        if stop is not None and stop():
+            return
+        time.sleep(delay)
 
 
 def complete(messages: list[dict[str, str]]) -> str:

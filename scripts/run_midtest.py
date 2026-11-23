@@ -242,47 +242,31 @@ def _html_checks(run_root: Path, snapshots: list[dict] | None) -> dict:
     return {"status": status, "candidates": candidates}
 
 
-def _room_evidence(run_root: Path, scenario: Scenario, index: int, request: Message, result: dict) -> dict:
+def _room_evidence(run_root: Path, scenario: Scenario, index: int, request: Message, result: dict,
+                   credential: str = "") -> dict:
     """Record finish, wait, and written files when the long evaluation report is absent."""
     room = api.get_room(request.room_id)
     parents = [task for task in api.list_tasks(request.room_id) if task.parent_id is None]
-    parent = parents[index - 1] if len(parents) >= index else None
+    messages = api.list_messages(request.room_id)
+    begin = next(i for i, message in enumerate(messages) if message.id == request.id)
+    scoped = []
+    for message in messages[begin + 1:]:
+        if message.sender.kind == "human" and message.kind == "task":
+            break
+        scoped.append(message)
+    task_refs = {message.task_id for message in scoped}
+    parent = next((task for task in parents if task.id in task_refs), None)
     waiting = room.pause is not None and "Deliver" in (room.pause.question or "")
     if parent is None or (waiting and parent.status != "done"):
         result["workflow_status"] = "awaiting_delivery" if waiting else result["workflow_status"]
+        if parent is None and room.status == "stopped":
+            result.update(workflow_status="failed", workflow_success=False)
         return result
     if parent.status != "done":
         result["workflow_status"] = parent.status
         result["workflow_success"] = False
         return result
-    artifacts = []
-    stage_root = run_root / scenario.id / "artifacts" / f"task_{index}"
-    for task in api.list_tasks(request.room_id):
-        if task.parent_id != parent.id or task.status != "done":
-            continue
-        from src.sandbox import workspace
-
-        folder = workspace(task.assignee)
-        if not folder.exists():
-            continue
-        for item in sorted(folder.rglob("*")):
-            relative = item.relative_to(folder)
-            if not item.is_file() or not relative.parts:
-                continue
-            if relative.parts[0] in {"handoff", "progress"} or any(part.startswith(".") for part in relative.parts):
-                continue
-            body = item.read_bytes()
-            destination = stage_root / task.assignee.split(":", 1)[1] / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(body)
-            artifacts.append({
-                "task_id": task.id,
-                "agent_id": task.assignee,
-                "path": relative.as_posix(),
-                "size_bytes": len(body),
-                "sha256": hashlib.sha256(body).hexdigest(),
-                "snapshot": destination.relative_to(run_root).as_posix(),
-            })
+    artifacts = _snapshot_outputs(run_root, scenario, index, request.room_id, parent.id, credential) or []
     report_path = run_root / "evaluations" / request.room_id / f"live_{index}.json"
     _write_json(report_path, {
         "request_id": request.id,
@@ -312,7 +296,11 @@ def _task_evidence(run_root: Path, scenario: Scenario, index: int, request: Mess
         result["workflow_report_error"] = str(exc)
         return result
     if report is None:
-        return _room_evidence(run_root, scenario, index, request, result)
+        result = _room_evidence(run_root, scenario, index, request, result, credential)
+        if task.verify_slides:
+            snapshots = result["artifacts"] if result["workflow_success"] is True else None
+            result["independent_checks"] = {"html_slides": _html_checks(run_root, snapshots)}
+        return result
     report_path = directory / request.room_id / f"{report['run_id']}.json"
     skill_id = report["skill_id"]
     result.update(workflow_status=report["status"], workflow_success=report["overall_success"],
@@ -348,7 +336,8 @@ def _show_messages(room_id: str, shown: int, credential: str) -> int:
     return len(messages)
 
 
-def run_scenario(scenario: Scenario, run_root: Path, human: Member, *, credential: str = "") -> list[dict]:
+def run_scenario(scenario: Scenario, run_root: Path, human: Member, *, credential: str = "",
+                 preferences: str = "") -> list[dict]:
     """Run two requests in one Session room without automatic answers."""
     from src import orchestrator
 
@@ -357,6 +346,8 @@ def run_scenario(scenario: Scenario, run_root: Path, human: Member, *, credentia
     tasks: list[dict] = []
     shown = 0
     for index, task in enumerate(scenario.tasks, start=1):
+        if preferences.strip():
+            api.post_message(room.id, human, "chat", preferences)
         before = {(agent.id, row["id"], row["version"]) for agent in scenario.agents
                   for row in memory_changes(agent.id)}
         print(f"\n{task.title}")
@@ -395,9 +386,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenario", choices=("all", *SCENARIOS), default="all")
     parser.add_argument("--check-materials", action="store_true", help="check the example files and list role tools offline")
     parser.add_argument("--root", type=Path, default=ROOT / "data" / "results" / "midtest")
+    parser.add_argument("--preferences", type=Path, help="JSON mapping scenario IDs to user-confirmed preferences")
     args = parser.parse_args(argv)
     try:
         scenarios = load_scenarios(args.materials, args.scenario)
+        preferences = json.loads(args.preferences.read_text(encoding="utf-8")) if args.preferences else {}
+        if (not isinstance(preferences, dict) or any(key not in SCENARIOS or not isinstance(value, str)
+                or not value.strip() or len(value) > CONTENT_LIMIT for key, value in preferences.items())):
+            raise ValueError("Preferences must map scenario IDs to non-empty bounded text")
     except (OSError, ValueError, BadZipFile) as exc:
         parser.exit(2, f"Materials error: {exc}\n")
     for scenario in scenarios:
@@ -426,7 +422,8 @@ def main(argv: list[str] | None = None) -> int:
         human = Member(api.DEFAULT_HUMAN_ID, "human", "Midtest requester")
         with trace_memory_access(run_root / "memory_access.jsonl"):
             for scenario in scenarios:
-                results.extend(run_scenario(scenario, run_root, human, credential=credential))
+                results.extend(run_scenario(scenario, run_root, human, credential=credential,
+                                            preferences=preferences.get(scenario.id, "")))
     except (EOFError, KeyboardInterrupt):
         print("Stopped awaiting human input. The partial dialogue is in the run directory.")
         return 1
@@ -434,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
         store.set_data_root(None)
         set_agent_root(None)
     print("Run complete. The evidence files contain workflow results and any independent checks.")
-    failed_checks = any(check["status"] == "failed" for result in results
+    failed_checks = any(check["status"] != "passed" for result in results
                         for check in result.get("independent_checks", {}).values())
     return 0 if all(result["workflow_success"] is True for result in results) and not failed_checks else 1
 

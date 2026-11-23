@@ -41,6 +41,17 @@ def test_read_file_pages_by_character_and_preserves_full_small_reads():
     assert "limit must be" in run(CODER, "read_file", {"path": path, "limit": True})
 
 
+def test_missing_handoff_read_offers_exact_paths_without_opening_another_version():
+    paths = ['handoff/abc123/brief.md', 'handoff/def456/brief.md']
+    for path in paths:
+        run(CODER, 'write_file', {'path': path, 'content': 'PRIVATE FILE CONTENT'})
+    result = run(CODER, 'read_file', {'path': 'handoff/abc1234/brief.md'})
+    assert result.startswith('No such file: handoff/abc1234/brief.md')
+    assert all(path in result for path in paths)
+    assert 'PRIVATE FILE CONTENT' not in result
+    assert run(CODER, 'read_file', {'path': paths[0]}) == 'PRIVATE FILE CONTENT'
+
+
 def test_write_actions_with_missing_arguments_leave_the_existing_file_intact():
     path = "notes.md"
     run(CODER, "write_file", {"path": path, "content": "original"})

@@ -489,15 +489,19 @@ class TaskDispatcher:
         return next((task for task, candidate in zip(group.children, group.stages)
                      if candidate.id == stage.revises), None)
 
-    def request_revision(self, task_id: str, reason: str) -> TaskGroup:
+    def request_revision(self, task_id: str, reason: str, *, target_id: str | None = None) -> TaskGroup:
         """Reopen the named work stage and invalidate completed dependent results."""
         with self._lock:
             self._writable_room()
             group, task = self._running_task(task_id)
             stages = group.stages_by_task()
-            target = self.revision_target(task_id)
+            target = (next((item for item in group.children if item.id == target_id), None)
+                      if target_id else self.revision_target(task_id))
             if target is None or target.status != "done":
                 raise DispatchError("The running review has no completed work stage to revise")
+            target_stage = stages[target.id]
+            if target_stage.kind != 'work' or stages[task_id].id not in _descendants(target_stage.id, group.stages):
+                raise DispatchError('A revision target must be an upstream work stage of this review')
             reason = _require_text(reason, "Revision reason")
             target_id = stages[target.id].id
             affected = _descendants(target_id, group.stages) | {target_id}
@@ -508,7 +512,32 @@ class TaskDispatcher:
                     self.api.upsert_task(other)
             return self.snapshot()
 
-    def continue_with(self, instruction: str, assignee: str, reviewer: str | None) -> TaskGroup:
+    def retry_failed_review(self, task_id: str, reason: str, *, target_id: str | None = None) -> TaskGroup:
+        """Reopen a failed review only when a human requests another revision."""
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            task = group.children[self._index(group, task_id)]
+            stage = self.stage_for(task_id)
+            target = (next((item for item in group.children if item.id == target_id), None)
+                      if target_id else self.revision_target(task_id))
+            target_stage = self.stage_for(target.id) if target is not None else None
+            affected = _descendants(target_stage.id, group.stages) if target_stage else set()
+            if (group.parent.status != 'failed' or task.status != 'failed' or stage.kind != 'review'
+                    or target is None or target.status != 'done'
+                    or target_stage.kind != 'work' or stage.id not in affected
+                    or any(other.status == 'failed' and self.stage_for(other.id).id not in affected
+                           for other in group.children)):
+                raise DispatchError('Only a failed review with a completed revision target can retry')
+            reason = _require_text(reason, 'Human revision request')
+            group.parent.status, group.parent.result = 'running', 'Human requested another revision'
+            self.api.upsert_task(group.parent)
+            task.status = 'running'
+            self.api.upsert_task(task)
+            return self.request_revision(task_id, reason, target_id=target_id)
+
+    def continue_with(self, instruction: str, assignee: str, reviewer: str | None, *,
+                      produces_artifact: bool | None = None) -> TaskGroup:
         """Add a follow-up to the open plan. The same parent task stays running."""
         with self._lock:
             self._writable_room()
@@ -525,7 +554,7 @@ class TaskDispatcher:
             done = [stage for task, stage in zip(group.children, group.stages) if task.status == "done"]
             depends = (done[-1].id,) if done else ()
             work_id = f"follow{uuid.uuid4().hex[:8]}"
-            added = [Stage(work_id, assignee, instruction, depends, "work")]
+            added = [Stage(work_id, assignee, instruction, depends, "work", produces_artifact=produces_artifact)]
             if reviewer and reviewer != assignee:
                 review_id = f"check{uuid.uuid4().hex[:8]}"
                 added.append(Stage(

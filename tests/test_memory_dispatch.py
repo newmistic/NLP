@@ -76,6 +76,24 @@ def test_success_scopes_memories_to_tasks_and_is_idempotent(runtime):
     assert len(memory_changes("agent:coder")) == 1
 
 
+def test_failure_memory_does_not_inherit_an_earlier_tasks_messages(runtime):
+    queues, _ = runtime
+    queues['Coder'][0] = {'type': 'reply', 'content': 'UNRELATED OLD TASK EVIDENCE'}
+    send()
+    approve()
+    assert 'UNRELATED OLD TASK EVIDENCE' in str(recent('agent:coder')[0]['evidence'])
+    queues['Planner'].append(PLAN)
+    queues['Researcher'].append(REPLY)
+    queues['Coder'].append(REPLY)
+    queues['Coder'].append(REPLY)
+    queues['Reviewer'].extend([FAIL, FAIL])
+    send()
+    latest = recent('agent:coder')[0]
+    assert latest['outcome'] == 'Task failed'
+    assert 'Missing values were not handled' in str(latest['evidence'])
+    assert 'UNRELATED OLD TASK EVIDENCE' not in str(latest['evidence'])
+
+
 def test_pause_restores_same_stage_and_context_material(runtime):
     queues, prompts = runtime
     queues["Researcher"] = deque([{"type": "pause", "question": "Which CSV?"},

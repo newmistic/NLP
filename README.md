@@ -13,6 +13,12 @@ NLP 期末项目。人下达任务后，几个分工不同的智能体可以私�
 
 模型用 `.env` 里的 HKGAI 或 DeepSeek，两套不要同时打开。
 
+群聊默认由协调角色根据本次请求生成阶段和依赖，不按房间名称直接套用报道或投资提案流程。角色身份、工具权限和独立验收要求仍然保留。原新闻、基金专用流程仅在服务器环境变量 `NLP_LEGACY_SCENE_WORKFLOWS=1` 时启用，供兼容旧演示使用；正常运行无需设置。
+
+交接只传递本任务依赖阶段保存的文件快照和结果。后续任务需要沿用已确认的交付时，由计划中的 `reuse_delivery` 声明；历史交付作为基线，不能替代当前待审核的版本。保存文件、审核通过和确认交付是分开的状态，缺少文件或明确审核结论时不会记为成功。普通问答可以通过 `produces_artifact=false` 直接回答。
+
+执行工具实际创建或修改的工作区文本文件也会进入待审核快照。最终 `reply` 可以用 `artifacts` 数组明确选择现有交付文件；路径仍受工作区、格式和大小限制。部分更新会保留内容与已验收版本一致的依赖文件，未经记录的变动不会作为旧版依赖自动带入。
+
 消息、任务、暂停和页面的说明见 [会话说明](docs/session.md)。
 
 ## 分工
@@ -32,7 +38,7 @@ NLP 期末项目。人下达任务后，几个分工不同的智能体可以私�
 │   ├── models.py                # 消息、任务、工具返回
 │   ├── session/                 # 房间、消息、暂停、历史
 │   ├── orchestrator.py          # 单聊和群聊的推进
-│   ├── task_dispatcher.py       # 群任务的父任务和三个子任务
+│   ├── task_dispatcher.py       # 群任务的阶段、依赖和状态
 │   ├── context.py               # 组装提示词
 │   ├── memory.py                # 长期经验，mem_*.md
 │   ├── evolution.py             # 任务结束后写经验
@@ -86,3 +92,14 @@ pytest
 ```
 
 测试不读取 API 密钥。群聊怎么试、暂停和交付怎么走，见 [会话说明](docs/session.md)。
+
+浏览器行为检查需要额外安装 `playwright` 和可用的 Chromium 浏览器。已安装 Chrome 时，可以设置 `$env:NLP_BROWSER_CHANNEL = 'chrome'` 使用它。没有可用浏览器时，HTML 幻灯片检查会标记为未验证，不计为通过。
+
+老师原始材料保留在本地，检查与运行入口分别为：
+
+```powershell
+python scripts/run_midtest.py Mid_Test.zip --check-materials
+python scripts/run_midtest.py Mid_Test.zip --scenario all
+```
+
+运行中的澄清和交付确认需要输入答复；没有答复时保留部分记录。`--preferences` 可读取按场景名组织的 JSON，将已确认偏好作为单独发言加入，保留老师任务原文。结果保存在 `data/results`，包含失败和未验证状态，退出码不会把未完成的独立检查算作成功。

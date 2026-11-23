@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from html import escape
@@ -113,7 +114,10 @@ def _check_browser(content: str, count: int) -> dict[str, Any]:
     checked = 0
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, timeout=10000)
+            options = {"headless": True, "timeout": 10000}
+            if os.environ.get("NLP_BROWSER_CHANNEL"):
+                options["channel"] = os.environ["NLP_BROWSER_CHANNEL"]
+            browser = playwright.chromium.launch(**options)
             try:
                 context = browser.new_context(offline=True, accept_downloads=False, service_workers="block",
                                               viewport={"width": 1280, "height": 800})

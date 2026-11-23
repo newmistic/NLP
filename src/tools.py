@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-import html
-import json
-import re
+import os
 import subprocess
 import sys
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from src.sandbox import SandboxError, resolve, workspace
+from src import web_sources
 
 GATED = {"delete_file", "git_push"}
 READ_FILE_LIMIT = 4000
@@ -108,42 +105,11 @@ def run_execution(agent_id: str, name: str, args: dict[str, Any]) -> ExecutionRe
 
 
 def _search(query: str) -> str:
-    if not query.strip():
-        return "Missing a search query"
-    url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(
-        {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
-    )
-    request = urllib.request.Request(url, headers={"User-Agent": "nlp-final-demo"})
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        return f"Search failed: {exc}"
-    lines: list[str] = []
-    if data.get("AbstractText"):
-        lines.append(str(data["AbstractText"]))
-    for topic in data.get("RelatedTopics", [])[:5]:
-        if isinstance(topic, dict) and topic.get("Text"):
-            lines.append(str(topic["Text"]))
-    return "\n".join(lines) or "No summary found"
+    return web_sources.search(query)
 
 
 def _fetch(url: str) -> str:
-    if not url.strip():
-        return "Missing a URL"
-    if not url.startswith(("http://", "https://")):
-        return "URL must start with http:// or https://"
-    request = urllib.request.Request(url, headers={"User-Agent": "nlp-final-demo"})
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            raw = response.read(200_000).decode("utf-8", errors="replace")
-    except Exception as exc:
-        return f"Fetch failed: {exc}"
-    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:4000] or "Page had no readable text"
+    return web_sources.fetch(url)
 
 
 def _format_error(path: str) -> str | None:
@@ -171,7 +137,21 @@ def _as_int(value: Any) -> int | None:
 def _read(agent_id: str, path: str, offset: int, limit: int) -> str:
     target = resolve(agent_id, path)
     if not target.exists() or not target.is_file():
-        return f"No such file: {path}"
+        root = workspace(agent_id)
+        candidates = []
+        for item in root.rglob(target.name):
+            if item.is_file() and not item.is_symlink() and '.git' not in item.parts:
+                relative = item.relative_to(root).as_posix()
+                try:
+                    resolve(agent_id, relative)
+                except SandboxError:
+                    continue
+                candidates.append(relative)
+                if len(candidates) == 5:
+                    break
+        hint = ('\nExisting paths with that filename (copy exactly; choose the current handoff):\n'
+                + '\n'.join(candidates)) if candidates else '\nUse list_files to find the exact available path.'
+        return f"No such file: {path}" + hint
     offset_n = 0 if offset is None else _as_int(offset)
     if offset_n is None or offset_n < 0:
         return "read_file offset must be a non-negative integer"
@@ -267,6 +247,9 @@ def _python(agent_id: str, args: dict[str, Any]) -> ExecutionResult:
         cwd=root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
         timeout=10,
         check=False,
     )
@@ -294,6 +277,9 @@ def _tests(agent_id: str, path: str, *, paths: Any = None, cwd: Any = None) -> E
             cwd=root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
             timeout=60,
             check=False,
         )

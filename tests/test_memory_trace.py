@@ -71,3 +71,23 @@ def test_unreadable_journal_is_reported_without_breaking_execution(runtime, monk
     result = access_summary(path, "room_private_coder", "msg_trace")
     assert result["available"] is False
     assert result["recording_error"] == "PermissionError"
+
+
+def test_parallel_rooms_keep_their_request_ids_in_access_records(runtime):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    item = save_memory('agent:coder', title='Test', task='Trace', outcome='done',
+                       next_time='Check', evidence=['test'], event_id='parallel')
+    path = runtime / 'parallel.jsonl'
+    ready = threading.Barrier(2)
+
+    def read(room):
+        orchestrator._turn.request_id = 'request:' + room
+        ready.wait(timeout=5)
+        MaterialCache('agent:coder', room).fetch('memory:' + item['id'], [])
+
+    with trace_memory_access(path), ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(read, ['room_group', 'room_private_coder']))
+    assert access_summary(path, 'room_group', 'request:room_group')['body_reads'] == 1
+    assert access_summary(path, 'room_private_coder', 'request:room_private_coder')['body_reads'] == 1
