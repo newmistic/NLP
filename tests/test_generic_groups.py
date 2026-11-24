@@ -8,6 +8,427 @@ from src.sandbox import set_agent_root, workspace
 from src.session import api, store
 
 
+@pytest.mark.parametrize('needs_file', [False, True])
+def test_exhausted_work_retains_partial_files_and_waits_for_feedback(rooms, monkeypatch, needs_file):
+    monkeypatch.setenv('NLP_GUIDED_DEMO', '1')
+    monkeypatch.setattr(orch, 'WORK_STEPS', 2)
+    room = 'room_group_newsroom'
+    retrying, writes, reviews, retry_writes = False, 0, 0, 0
+
+    def model(messages, *args, **kwargs):
+        nonlocal writes, reviews, retry_writes
+        prompt = messages[1]['content']
+        if 'output plan' in prompt:
+            action = {'type': 'plan', 'summary': 'Prepare a source memo', 'stages': [
+                {'id': 'work', 'assignee': 'agent:editor', 'goal': 'Prepare a complete source memo.',
+                 'kind': 'work', 'depends_on': [], 'produces_artifact': needs_file},
+                {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Check the source memo.',
+                 'kind': 'review', 'depends_on': ['work']},
+            ]}
+        elif 'output review' in prompt:
+            reviews += 1
+            action = {'type': 'review', 'passed': True, 'content': 'Checked the completed memo.'}
+        elif retrying and retry_writes:
+            action = {'type': 'reply', 'content': 'Completed the corrected source memo with evidence limits.'}
+        else:
+            writes += 1
+            retry_writes += int(retrying)
+            action = {'type': 'tool', 'name': 'write_file', 'args': {
+                'path': 'memo.txt', 'content': 'Completed memo.' if retrying else f'Partial memo {writes}.'}}
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Prepare and check a source memo.')
+    orch.handle_turn(room)
+    tasks = api.list_tasks(room)
+    parent, = [task for task in tasks if task.parent_id is None]
+    assert parent.status == 'failed'
+    assert reviews == 0
+    assert (workspace('agent:editor')/'memo.txt').read_text(encoding='utf-8').startswith('Partial memo')
+    assert orch._load(room)['wait'] == 'retry_work'
+    assert orch._load(room)['failed_attempts']
+    retrying = True
+    api.resume_room(room, rooms.id, 'Finish the saved memo and then check it.')
+    orch.handle_turn(room)
+    assert reviews == 1
+    api.resume_room(room, rooms.id, 'yes');orch.handle_turn(room)
+    assert next(task for task in api.list_tasks(room) if task.id == parent.id).status == 'done'
+    assert (workspace('agent:editor')/'memo.txt').read_text(encoding='utf-8') == 'Completed memo.'
+
+
+def test_research_handoff_keeps_earlier_source_pages_available(rooms, monkeypatch):
+    room, fetches = 'room_group_newsroom', 0
+    pages = [f'Source: https://evidence.example/{i}\n\nSTUDY_{i}_KEY_FINDING\n' + 'Evidence text. '*380
+             for i in range(3)]
+
+    def tool(agent, name, args, **kwargs):
+        assert agent == 'agent:reporter' and name == 'fetch_url'
+        return pages[int(args['url'].rsplit('/', 1)[-1])]
+
+    def model(messages, *args, **kwargs):
+        nonlocal fetches
+        prompt = messages[1]['content']
+        if 'output plan' in prompt:
+            action = {'type': 'plan', 'summary': 'Compare three source pages', 'stages': [
+                {'id': 'research', 'assignee': 'agent:reporter', 'goal': 'Compare the three sources.',
+                 'kind': 'work', 'depends_on': [], 'produces_artifact': False},
+                {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Check the comparison.',
+                 'kind': 'review', 'depends_on': ['research']},
+            ]}
+        elif 'output review' in prompt:
+            action = {'type': 'review', 'passed': True, 'content': 'The comparison cites all three source pages.'}
+        elif fetches < 3:
+            action = {'type': 'tool', 'name': 'fetch_url', 'args': {'url': f'https://evidence.example/{fetches}'}}
+            fetches += 1
+        else:
+            assert all(f'STUDY_{i}_KEY_FINDING' in prompt for i in range(3))
+            action = {'type': 'reply', 'content': 'Source 0, 1 and 2 findings agree, with the stated excerpt limits.'}
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'run_tool', tool)
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Compare the supplied three research pages.')
+    orch.handle_turn(room)
+    assert api.get_room(room).pause.question == 'Deliver this result?'
+    api.resume_room(room, rooms.id, 'yes');orch.handle_turn(room)
+    assert next(task for task in api.list_tasks(room) if task.parent_id is None).status == 'done'
+
+
+@pytest.mark.parametrize('legacy_resume', [False, True])
+def test_fetched_page_index_survives_clipping_and_reads_the_original_cached_bytes(rooms, monkeypatch, legacy_resume):
+    room, calls, cached_path = 'room_group_newsroom', 0, None
+    original_build = orch.build
+
+    def clipped_build(*args, **kwargs):
+        kwargs['observation_limit'] = 0
+        return original_build(*args, **kwargs)
+
+    def model(messages, *args, **kwargs):
+        nonlocal calls, cached_path
+        prompt = messages[1]['content']
+        if 'output plan' in prompt:
+            action = {'type': 'plan', 'summary': 'Read a paginated source', 'stages': [
+                {'id': 'research', 'assignee': 'agent:reporter', 'goal': 'Read the source.',
+                 'kind': 'work', 'depends_on': [], 'produces_artifact': False},
+                {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Check the findings.',
+                 'kind': 'review', 'depends_on': ['research']},
+            ]}
+        elif 'output review' in prompt:
+            action = {'type': 'review', 'passed': True, 'content': 'The source excerpt supports the findings.'}
+        else:
+            calls += 1
+            if calls == 1:
+                action = {'type': 'tool', 'name': 'fetch_url', 'args': {'url': 'https://primary.example/article'}}
+            elif legacy_resume and calls == 2:
+                action = {'type': 'pause', 'question': 'Keep the existing brief format?'}
+            elif calls == (3 if legacy_resume else 2):
+                cached_path, = (workspace('agent:reporter')/'handoff').rglob('source.txt')
+                relative = cached_path.relative_to(workspace('agent:reporter')).as_posix()
+                assert relative in prompt and 'Fetched-page index' in prompt
+                assert 'FULL RAW EVIDENCE' not in prompt
+                if legacy_resume:
+                    assert '"offset": null' in prompt
+                action = {'type': 'tool', 'name': 'read_file', 'args': {'path': relative}}
+            else:
+                assert cached_path.read_text(encoding='utf-8').endswith('FULL RAW EVIDENCE')
+                action = {'type': 'reply', 'content': 'The cached primary source excerpt supports the stated finding.'}
+        return iter([json.dumps(action)])
+
+    original_tool = orch.run_tool
+    monkeypatch.setattr(orch, 'run_tool', lambda agent, name, args, **kwargs:
+                        'Source: https://primary.example/article\n\n' + 'Preface. '*80 + 'FULL RAW EVIDENCE'
+                        if name == 'fetch_url' else original_tool(agent, name, args, **kwargs))
+    monkeypatch.setattr(orch, 'build', clipped_build)
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Read and check the paginated source.')
+    orch.handle_turn(room)
+    if legacy_resume:
+        assert api.get_room(room).pause is not None
+        state = orch._load(room)
+        state['source_reads'] = []
+        for entry in state['tool_outputs']:
+            entry.pop('args', None)
+        original = state['tool_outputs'][0]
+        state['tool_outputs'].extend({'agent_id': original['agent_id'], 'task_id': original['task_id'],
+                                      'tool': 'read_file', 'output': 'Later unrelated file read.'}
+                                     for _ in range(120))
+        orch._save(room, state)
+        api.resume_room(room, rooms.id, 'Keep the existing format.')
+        orch.handle_turn(room)
+    assert calls == (4 if legacy_resume else 3)
+    assert api.get_room(room).pause.question == 'Deliver this result?'
+
+
+def test_new_human_feedback_starts_a_fresh_but_bounded_review_cycle(rooms, monkeypatch):
+    room='room_group_newsroom'
+    retrying, writes, reviews, new_reviews = False, 0, 0, 0
+
+    def model(messages, *args, **kwargs):
+        nonlocal writes, reviews, new_reviews
+        if 'output plan' in messages[1]['content']:
+            action={'type':'plan','summary':'Prepare a memo','stages':[
+                {'id':'work','assignee':'agent:editor','goal':'Save memo.md.','kind':'work','depends_on':[],'produces_artifact':True},
+                {'id':'check','assignee':'agent:fact_checker','goal':'Check the memo.','kind':'review','depends_on':['work'],'revises':'work'},
+            ]}
+        elif 'output review' in messages[1]['content']:
+            reviews+=1
+            if retrying:new_reviews+=1
+            action={'type':'review','passed':retrying and new_reviews==2,'content':'Verified the revised memo.' if retrying and new_reviews==2 else 'Correct the remaining defect.'}
+        else:
+            writes+=1
+            action=({'type':'tool','name':'write_file','args':{'path':'memo.md','content':f'Actual memo version {writes}.'}}
+                    if writes%2 else {'type':'reply','content':'Saved the memo.'})
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch,'iter_content',model)
+    api.post_message(room,rooms,'task','Write and independently verify a memo.')
+    orch.handle_turn(room)
+    assert reviews==2
+    api.resume_room(room,rooms.id,'yes');orch.handle_turn(room)
+    assert orch.reopen_failed(room)
+    retrying=True
+    api.resume_room(room,rooms.id,'Please correct the outstanding findings and recheck the saved result.')
+    orch.handle_turn(room)
+    assert new_reviews==2
+    assert api.get_room(room).pause.question=='Deliver this result?'
+    api.resume_room(room,rooms.id,'yes');orch.handle_turn(room)
+    parent,=[t for t in api.list_tasks(room) if t.parent_id is None]
+    assert parent.status=='done'
+
+
+def test_large_handoff_gets_enough_review_steps_to_read_every_page(rooms, monkeypatch):
+    room = 'room_group_newsroom'
+    writes, reads = 0, 0
+    names = [f'part{i}.txt' for i in range(4)]
+
+    def model(messages, *args, **kwargs):
+        nonlocal writes, reads
+        if 'output plan' in messages[1]['content']:
+            action = {'type': 'plan', 'summary': 'Prepare and check four long files', 'stages': [
+                {'id': 'write', 'assignee': 'agent:editor', 'goal': 'Save four long files.', 'kind': 'work', 'depends_on': [], 'produces_artifact': True},
+                {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Read and check every file.', 'kind': 'review', 'depends_on': ['write']},
+            ]}
+        elif 'output review' in messages[1]['content']:
+            if reads < 20:
+                name = names[reads//5]
+                path, = (workspace('agent:fact_checker')/'handoff').rglob(name)
+                action = {'type': 'tool', 'name': 'read_file', 'args': {'path': path.relative_to(workspace('agent:fact_checker')).as_posix(), 'offset': (reads%5)*4000}}
+                reads += 1
+            else:
+                action = {'type': 'review', 'passed': True, 'content': 'Read all twenty pages of the four saved files.'}
+        else:
+            action = ({'type': 'tool', 'name': 'write_file', 'args': {'path': names[writes], 'content': 'Validated text. ' * 1333}}
+                      if writes < 4 else {'type': 'reply', 'content': 'Saved all four files.'})
+            writes += 1
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Prepare four long text files and independently check every page.')
+    orch.handle_turn(room)
+    assert reads == 20
+    assert api.get_room(room).pause.question == 'Deliver this result?'
+
+
+@pytest.mark.parametrize('failure_kind', ['work', 'review'])
+def test_completed_failed_attempt_can_be_reopened_for_visible_human_feedback(rooms, monkeypatch, failure_kind):
+    monkeypatch.delenv('NLP_GUIDED_DEMO', raising=False)
+    room = 'room_group_newsroom'
+    retrying, writes, reviews = False, 0, 0
+
+    def model(messages, *args, **kwargs):
+        nonlocal writes, reviews
+        if 'output plan' in messages[1]['content']:
+            action = {'type': 'plan', 'summary': 'Prepare memo', 'stages': [
+                {'id': 'write', 'assignee': 'agent:editor', 'goal': 'Save memo.md.', 'kind': 'work', 'depends_on': [], 'produces_artifact': True},
+                {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Check the current memo.', 'kind': 'review', 'depends_on': ['write'], 'revises': 'write'},
+            ]}
+        elif 'output review' in messages[1]['content']:
+            reviews += 1
+            if reviews % 2:
+                expected = 'Updated memo.' if retrying else 'Draft memo.'
+                path = next(p for p in (workspace('agent:fact_checker')/'handoff').rglob('memo.md')
+                            if p.read_text(encoding='utf-8') == expected)
+                if retrying:
+                    assert path.read_text(encoding='utf-8') == 'Updated memo.'
+                action = {'type': 'tool', 'name': 'read_file', 'args': {'path':path.relative_to(workspace('agent:fact_checker')).as_posix()}}
+            else:
+                action = {'type': 'review', 'passed': retrying, 'content': 'The current memo was checked.'}
+        elif failure_kind == 'work' and not retrying:
+            action = {'type': 'reply', 'content': 'Unable to save the requested file.'}
+        else:
+            writes += 1
+            action = ({'type': 'tool', 'name': 'write_file', 'args': {'path': 'memo.md', 'content': 'Updated memo.' if retrying else 'Draft memo.'}}
+                      if writes % 2 else {'type': 'reply', 'content': 'Saved memo.md.'})
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Prepare and check a memo.')
+    orch.handle_turn(room)
+    if api.get_room(room).pause is not None:
+        api.resume_room(room, rooms.id, 'yes')
+        orch.handle_turn(room)
+    assert orch.can_retry_failed(room)
+    assert orch.reopen_failed(room)
+    parent, = [t for t in api.list_tasks(room) if t.parent_id is None]
+    assert parent.status == 'failed'
+    assert not orch.can_retry_failed(room)
+    retrying = True
+    api.resume_room(room, rooms.id, 'Please revise and save the memo, then independently review it.')
+    orch.handle_turn(room)
+    assert api.get_room(room).pause.question == 'Deliver this result?'
+    api.resume_room(room, rooms.id, 'yes')
+    orch.handle_turn(room)
+    parent, = [t for t in api.list_tasks(room) if t.parent_id is None]
+    assert parent.status == 'done'
+
+
+@pytest.mark.parametrize('required', [['search'], ['nonexistent_tool'], 'search'])
+def test_stage_tool_requirements_are_checked_before_any_work_runs(rooms, required):
+    from src.task_dispatcher import DispatchError, TaskDispatcher
+    plan = {'type': 'plan', 'summary': 'Discover current public information', 'stages': [
+        {'id': 'discover', 'assignee': 'agent:editor', 'goal': 'Discover current public information.',
+         'kind': 'work', 'depends_on': [], 'requires_tools': required},
+        {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Check the evidence.',
+         'kind': 'review', 'depends_on': ['discover']},
+    ]}
+    with pytest.raises(DispatchError):
+        TaskDispatcher('room_group_newsroom').create(plan)
+    assert not api.list_tasks('room_group_newsroom')
+
+
+def test_capable_research_can_feed_a_file_only_writer(rooms):
+    from src.task_dispatcher import TaskDispatcher
+    group = TaskDispatcher('room_group_newsroom').create({'type': 'plan', 'summary': 'Research and summarize', 'stages': [
+        {'id': 'research', 'assignee': 'agent:reporter', 'goal': 'Collect public evidence.', 'kind': 'work', 'depends_on': [], 'requires_tools': ['search', 'fetch_url', 'write_file']},
+        {'id': 'write', 'assignee': 'agent:editor', 'goal': 'Summarize the supplied evidence.', 'kind': 'work', 'depends_on': ['research'], 'requires_tools': ['read_file', 'write_file']},
+        {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Check the summary.', 'kind': 'review', 'depends_on': ['write'], 'requires_tools': ['read_file']},
+    ]})
+    assert len(group.children) == 3
+
+
+def test_separate_review_stages_each_get_a_bounded_revision(rooms, monkeypatch):
+    room = 'room_group_newsroom'
+    writes, reviews = {}, {}
+
+    def model(messages, *args, **kwargs):
+        if 'output plan' in messages[1]['content']:
+            action = {'type': 'plan', 'summary': 'Prepare two checked notes', 'stages': [
+                {'id': 'first', 'assignee': 'agent:editor', 'goal': 'Save first.md.', 'kind': 'work', 'depends_on': [], 'produces_artifact': True},
+                {'id': 'check1', 'assignee': 'agent:fact_checker', 'goal': 'Check first.md.', 'kind': 'review', 'depends_on': ['first'], 'revises': 'first'},
+                {'id': 'second', 'assignee': 'agent:editor', 'goal': 'Save second.md.', 'kind': 'work', 'depends_on': ['check1'], 'produces_artifact': True},
+                {'id': 'check2', 'assignee': 'agent:fact_checker', 'goal': 'Check second.md.', 'kind': 'review', 'depends_on': ['second'], 'revises': 'second'},
+            ]}
+        else:
+            task, = [t for t in api.list_tasks(room) if t.parent_id and t.status == 'running']
+            name = 'first.md' if 'first.md' in task.goal else 'second.md'
+            if 'output review' in messages[1]['content']:
+                reviews[name] = reviews.get(name, 0) + 1
+                action = {'type': 'review', 'passed': reviews[name] == 2, 'content': 'Checked the current note.' if reviews[name] == 2 else 'Revise the note before delivery.'}
+            else:
+                writes[name] = writes.get(name, 0) + 1
+                action = ({'type': 'tool', 'name': 'write_file', 'args': {'path': name, 'content': 'Current note.'}}
+                          if writes[name] % 2 else {'type': 'reply', 'content': 'Saved the current note.'})
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Prepare two short notes and check each one.')
+    orch.handle_turn(room)
+    assert reviews == {'first.md': 2, 'second.md': 2}
+    assert api.get_room(room).pause.question == 'Deliver this result?'
+
+
+@pytest.mark.parametrize('accept_retry', [True, False])
+def test_guided_work_retry_keeps_original_goal_and_requires_review(rooms, monkeypatch, accept_retry):
+    monkeypatch.setenv('NLP_GUIDED_DEMO', '1')
+    room = 'room_group_newsroom'
+    retrying, writes, reviews = False, 0, 0
+
+    def model(messages, *args, **kwargs):
+        nonlocal writes, reviews
+        prompt = messages[1]['content']
+        if 'output plan' in prompt:
+            action = {'type': 'plan', 'summary': 'Prepare a memo', 'stages': [
+                {'id': 'write', 'assignee': 'agent:editor', 'goal': 'Save memo.md from the request.',
+                 'kind': 'work', 'depends_on': [], 'produces_artifact': True},
+                {'id': 'check', 'assignee': 'agent:fact_checker', 'goal': 'Verify the memo.',
+                 'kind': 'review', 'depends_on': ['write'], 'revises': 'write'},
+            ]}
+        elif 'output review' in prompt:
+            reviews += 1
+            action = {'type': 'review', 'passed': True, 'content': 'The current saved memo meets the request.'}
+        elif not retrying:
+            action = {'type': 'reply', 'content': 'The requested file could not be saved.'}
+        else:
+            assert 'Save memo.md from the request.' in prompt
+            assert 'Save the actual memo and have it reviewed.' in prompt
+            writes += 1
+            action = ({'type': 'tool', 'name': 'write_file', 'args': {'path': 'memo.md', 'content': 'Requested memo.'}}
+                      if writes == 1 else {'type': 'reply', 'content': 'Saved memo.md.'})
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Write a short memo to the staff.')
+    orch.handle_turn(room)
+    assert 'This stage failed' in api.get_room(room).pause.question
+    assert orch._load(room)['failed_attempts'][0]['status'] == 'failed'
+    retrying = True
+    api.resume_room(room, rooms.id, 'Save the actual memo and have it reviewed.' if accept_retry else 'no')
+    orch.handle_turn(room)
+    if accept_retry:
+        assert reviews == 1
+        assert api.get_room(room).pause.question == 'Deliver this result?'
+        api.resume_room(room, rooms.id, 'yes')
+        orch.handle_turn(room)
+    parent, = [task for task in api.list_tasks(room) if task.parent_id is None]
+    assert (parent.status == 'done') is accept_retry
+
+
+@pytest.mark.parametrize('room,writer,reviewer', [
+    ('room_group_newsroom', 'agent:editor', 'agent:fact_checker'),
+    ('room_group_fund', 'agent:research', 'agent:risk'),
+])
+@pytest.mark.parametrize('legacy_revision', ['', 'Earlier review note', None, [], ['old note'],
+                                          {'task_id': 'earlier-task', 'findings': 'Old findings'}])
+def test_saved_revision_formats_do_not_break_group_execution(rooms, monkeypatch, room, writer,
+                                                            reviewer, legacy_revision):
+    save = orch._save
+    injected = False
+
+    def save_with_old_state(room_id, state):
+        nonlocal injected
+        if not injected and state.get('parent_id'):
+            state['revision'] = legacy_revision
+            injected = True
+        save(room_id, state)
+
+    def model(messages, *args, **kwargs):
+        prompt = messages[1]['content']
+        if 'output plan' in prompt:
+            action = {'type': 'plan', 'summary': 'Answer a question', 'stages': [
+                {'id': 'answer', 'assignee': writer, 'goal': 'Say hello without creating files.',
+                 'kind': 'work', 'depends_on': [], 'produces_artifact': False},
+                {'id': 'check', 'assignee': reviewer, 'goal': 'Verify the greeting.',
+                 'kind': 'review', 'depends_on': ['answer']},
+            ]}
+        elif 'output review' in prompt:
+            action = {'type': 'review', 'passed': True, 'content': 'The greeting meets the request.'}
+        else:
+            assert 'Old findings' not in prompt
+            action = {'type': 'reply', 'content': 'Hello.'}
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, '_save', save_with_old_state)
+    monkeypatch.setattr(orch, 'iter_content', model)
+    api.post_message(room, rooms, 'task', 'Say hello; do not create a file.')
+    orch.handle_turn(room)
+    assert injected
+    assert api.get_room(room).pause.question == 'Deliver this result?'
+    api.resume_room(room, rooms.id, 'yes')
+    orch.handle_turn(room)
+    parent, = [task for task in api.list_tasks(room) if task.parent_id is None]
+    assert parent.status == 'done'
+
+
 @pytest.fixture
 def rooms(tmp_path, monkeypatch):
     monkeypatch.delenv("NLP_LEGACY_SCENE_WORKFLOWS", raising=False)
@@ -223,8 +644,6 @@ def test_rooms_execute_request_specific_plans_without_specialized_routing(rooms,
                 action = {"type": "review", "passed": True, "content": "The document matches the requested scope."}
         elif role == "writer":
             counts["write"] = counts.get("write", 0) + 1
-            if counts['write'] == 1:
-                assert 'minimal useful scaffold' in user
             if output_name.endswith('.py'):
                 assert "append_file that block next" not in user
             action = ({"type": "tool", "name": "write_file", "args": {"path": output_name, "content": body}}

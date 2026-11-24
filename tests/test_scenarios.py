@@ -32,9 +32,9 @@ def test_each_scenario_has_its_own_group(tmp_path: Path):
 def test_course_scenario_tool_permissions():
     expected = {
         "lead": ("list_files", "read_file"),
-        "dev": ("list_files", "read_file", "write_file", "append_file", "edit_file", "delete_file", "run_python"),
-        "qa": ("list_files", "read_file", "write_file", "edit_file", "run_python", "run_tests"),
-        "release": ("list_files", "read_file", "write_file", "edit_file"),
+        "dev": ("list_files", "read_file", "write_file", "append_file", "edit_file", "delete_file", "run_python", "git_commit", "git_push"),
+        "qa": ("list_files", "read_file", "write_file", "edit_file", "run_python", "run_tests", "git_commit", "git_push"),
+        "release": ("list_files", "read_file", "write_file", "edit_file", "git_commit", "git_push"),
         "chief_editor": ("list_files", "read_file"),
         "reporter": ("search", "fetch_url", "list_files", "read_file", "write_file", "append_file", "edit_file"),
         "fact_checker": ("search", "fetch_url", "list_files", "read_file", "write_file"),

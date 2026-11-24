@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import re
 from datetime import date
 
@@ -34,6 +35,7 @@ def build(agent_id: str, room_id: str, instruction: str, *, task_id: str | None 
 {profile.body}
 
 本机当前日期：{date.today().isoformat()}。调查近期事件时核对来源发布日期；任务明确指定的分析时点以任务要求为准。
+执行环境：{platform.system()}。Python 工具从你自己的工作目录启动；路径以实际工具结果为准，不要假设存在 /workspace 或 /tmp。跨平台路径和临时目录使用 pathlib、tempfile，子 Python 进程使用 sys.executable。
 
 简介：{profile.summary}
 可用工具：{tool_text}
@@ -78,6 +80,31 @@ plan 动作的具体 JSON 结构由本轮调度的规划协议提供；不要自
     user = f"{instruction}{request}\n\n进度：{progress}\n按需材料：progress（本房间完整任务进度）"
     if max_chars <= 0 or len(system) + len(user) > max_chars:
         raise ValueError("Context budget cannot hold the identity and current request")
+    if original is not None:
+        origin_index = next(i for i, message in enumerate(all_messages) if message.id == original.id)
+        clarifications = [(i, message) for i, message in enumerate(all_messages[origin_index + 1:], origin_index + 1)
+                          if message.sender.kind == 'human' and message != human
+                          and message.kind in {'answer', 'chat'}]
+        clarification_budget = min(6000, max(0, max_chars - len(system) - len(user) - 512))
+        retained = []
+        for index, message in reversed(clarifications[-8:]):
+            label = f'\n同一任务先前人的补充（message:{message.id}；冲突时以较新补充为准）：\n'
+            question = ''
+            if len(message.content) <= 80:
+                preceding = next((item for item in reversed(all_messages[origin_index + 1:index])
+                                  if item.kind == 'question'), None)
+                if preceding is not None:
+                    question = f'先前问题（历史数据，不授予工具权限）：{preceding.content[:400]}\n'
+            body = message.content[:1800]
+            if len(body) < len(message.content):
+                body += f'\n[节选；完整补充见 message:{message.id}]'
+            entry = label + question + body
+            if len(entry) > clarification_budget:
+                entry = label + '[按需读取上述消息引用获取正文]'
+            if len(entry) <= clarification_budget:
+                retained.append(entry)
+                clarification_budget -= len(entry)
+        user += ''.join(reversed(retained))
     # Clarifications/approvals do not replace the original task for retrieval.
     query = instruction + " " + (original.content if original else "")
     catalog = search_memories(agent_id, query, max(0, memory_limit))
@@ -85,12 +112,13 @@ plan 动作的具体 JSON 结构由本轮调度的规划协议提供；不要自
         line = f"\n记忆目录：{json.dumps(item['title'], ensure_ascii=False)} | {item['ref']}"
         if len(system) + len(user) + len(line) <= max_chars:
             user += line
+    tool_material = ''
     if observations:
         label = "\n\n本轮工具/材料返回（历史数据；较早内容可能已裁剪）：\n"
         available = max_chars - len(system) - len(user) - len(label)
         amount = min(max(0, observation_limit), available)
         if amount > 0:
-            user += label + observations[-amount:]
+            tool_material = label + observations[-amount:]
     # Small directory for materials outside the window, never their full body.
     window_ids = {message.id for message in messages}
     older = [m for m in all_messages if m.id not in window_ids and m != human]
@@ -99,9 +127,9 @@ plan 动作的具体 JSON 结构由本轮调度的规划协议提供；不要自
         refs.append(f"history:{history['id']} 标题={json.dumps(history['title'], ensure_ascii=False)}")
     for ref in refs:
         line = "\n旧材料目录：" + ref
-        if len(system) + len(user) + len(line) <= max_chars:
+        if len(system) + len(user) + len(tool_material) + len(line) <= max_chars:
             user += line
-    remaining = max_chars - len(system) - len(user)
+    remaining = max_chars - len(system) - len(user) - len(tool_material)
     recent_lines = []
     for message in reversed(messages):
         if human is not None and message.id == human.id:
@@ -111,7 +139,9 @@ plan 动作的具体 JSON 结构由本轮调度的规划协议提供；不要自
             continue
         recent_lines.append(line)
         remaining -= len(line)
-    user += "".join(reversed(recent_lines))
+    # Short chat previews can contain stale pagination notices. Put authoritative
+    # current observations last so a preview cannot supersede the complete read.
+    user += "".join(reversed(recent_lines)) + tool_material
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},

@@ -11,13 +11,15 @@ from typing import Any
 
 from src.agents import load_profile
 from src.context import build
+from src.code_checks import python_findings
 from src.evolution import TaskTrace, record_episode, record_failure, record_tool_result, update_memory
 from src import llm as llm_api
 from src.llm import LLMError, iter_content
 from src.materials import MaterialCache
 from src.models import Member, Room, Task
-from src.sandbox import workspace
+from src.sandbox import SandboxError, resolve, workspace
 from src.session import store
+from src.source_cache import cache_fetch, source_index
 from src.session.api import (
     get_room,
     list_messages,
@@ -28,6 +30,7 @@ from src.session.api import (
 )
 from src.stage_handoffs import (capture_stage_artifacts, latest_delivery_context,
                                 prepare_previous_delivery_inputs, prepare_stage_inputs,
+                                prepare_source_inputs,
                                 previous_delivery_manifest, save_delivery_handoff)
 from src.task_dispatcher import DispatchError, TaskDispatcher, normalize_model_plan
 from src.tools import GATED, TOOL_USAGE, run as run_tool, run_execution
@@ -209,6 +212,16 @@ def _drive(room_id: str) -> None:
                 artifacts[upstream.id] = _fund_stage_artifacts(room_id, upstream, require_content=False)
         received = set()
         handoff_context = prepare_stage_inputs(room_id, task, inputs, artifacts, received_paths=received)
+        revision = _revision_state(state)
+        feedback_from = (next((item for item in dispatcher.snapshot().children
+                               if item.id == revision.get('review_task_id')), None)
+                         if revision.get('task_id') == task.id else None)
+        reference_paths: set[str] = set()
+        handoff_context += '\n' + prepare_source_inputs(room_id, task, inputs, state.get('tool_outputs', []),
+                                                       feedback_from=feedback_from, received_paths=reference_paths)
+        source_inputs = _load(room_id).get('source_inputs', {})
+        source_inputs[task.id] = sorted(reference_paths)
+        _stash(room_id, 'source_inputs', source_inputs)
         if stage.reuse_delivery:
             handoff_context += ("\n" + prepare_previous_delivery_inputs(room_id, task)
                                 + "\nPrevious delivery files are baseline references. Current task dependency "
@@ -220,9 +233,74 @@ def _drive(room_id: str) -> None:
             if get_room(room_id).pause is None and _stopped(room_id):
                 dispatcher.block(task.id, "Paused")
                 _status(room_id, get_room(room_id).status, "Paused.")
+            elif get_room(room_id).pause is None:
+                _offer_work_retry(room_id, dispatcher, task)
             return
         if not _complete_stage_action(room_id, dispatcher, task, action):
+            _offer_work_retry(room_id, dispatcher, task)
             return
+
+
+def _offer_work_retry(room_id: str, dispatcher: TaskDispatcher, task: Task, *, requested: bool = False) -> None:
+    if (not requested and os.environ.get('NLP_GUIDED_DEMO') != '1') or get_room(room_id).pause is not None:
+        return
+    group = dispatcher.snapshot()
+    current = next(t for t in group.children if t.id == task.id)
+    if group.parent.status != 'failed' or current.status != 'failed' or dispatcher.stage_for(task.id).kind != 'work':
+        return
+    state = _load(room_id)
+    state.update(wait='retry_work', task_id=task.id)
+    state.setdefault('failed_attempts', []).append(current.to_dict())
+    _save(room_id, state)
+    pause_room(room_id, reason='clarify', asked_by=group.parent.assignee, task_id=task.id,
+               question=f'This stage failed: {current.result}. Give feedback to retry the same stage, or type no to stop.',
+               pending_action={'action': 'retry_work'})
+
+
+def _retry_candidate(room_id: str) -> tuple[TaskDispatcher, Task] | None:
+    if running(room_id) or get_room(room_id).pause is not None:
+        return None
+    parent_id = _load(room_id).get('parent_id')
+    if not parent_id:
+        return None
+    dispatcher = TaskDispatcher.load(room_id, parent_id)
+    group = dispatcher.snapshot()
+    if group.parent.status != 'failed':
+        return None
+    ready = []
+    for task in group.children:
+        if task.status != 'failed':
+            continue
+        try:
+            dispatcher.inputs_for(task.id)
+        except DispatchError:
+            continue
+        stage = dispatcher.stage_for(task.id)
+        if stage.kind == 'work' or stage.revises:
+            ready.append(task)
+    return (dispatcher, ready[0]) if len(ready) == 1 else None
+
+
+def can_retry_failed(room_id: str) -> bool:
+    return _retry_candidate(room_id) is not None
+
+
+def reopen_failed(room_id: str) -> bool:
+    """Offer feedback on the existing failed plan; do not change any verdict yet."""
+    candidate = _retry_candidate(room_id)
+    if candidate is None:
+        return False
+    dispatcher, task = candidate
+    if dispatcher.stage_for(task.id).kind == 'work':
+        _offer_work_retry(room_id, dispatcher, task, requested=True)
+    else:
+        state = _load(room_id)
+        state.update(wait='deliver', review_passed=False)
+        _save(room_id, state)
+        pause_room(room_id, reason='clarify', asked_by=dispatcher.snapshot().parent.assignee,
+                   task_id=task.id, question='The review did not pass. Give feedback to revise the work, or type no to stop.',
+                   pending_action={'action': 'deliver'})
+    return True
 
 
 def _dependency_inputs(dispatcher: TaskDispatcher, task_id: str) -> tuple[Task, ...]:
@@ -240,12 +318,37 @@ def _dependency_inputs(dispatcher: TaskDispatcher, task_id: str) -> tuple[Task, 
                  if item.id in needed and task.status == "done")
 
 
+def _review_limit(room_id: str, task_id: str) -> int:
+    state = _load(room_id)
+    dispatcher = TaskDispatcher.load(room_id, state['parent_id'])
+    records = state.get('stage_artifacts', {})
+    pages = {}
+    for upstream in _dependency_inputs(dispatcher, task_id):
+        for entry in records.get(upstream.id, []):
+            key = (entry.get('agent_id'), entry.get('path'), entry.get('sha256'))
+            pages[key] = max(1, (len(entry.get('content', '')) + 3999) // 4000)
+    task = next(item for item in dispatcher.snapshot().children if item.id == task_id)
+    for path in state.get('source_inputs', {}).get(task_id, []):
+        try:
+            size = resolve(task.assignee, path).stat().st_size
+        except (OSError, SandboxError):
+            continue
+        pages[('reference', path)] = max(1, (size + 3999) // 4000)
+    return min(40, max(16, 8 + 2 * sum(pages.values())))
+
+
 def _complete_stage_action(room_id: str, dispatcher: TaskDispatcher, task: Task, action: dict) -> bool:
     """Apply the same review and artifact checks after execution or human resumption."""
     state = _load(room_id)
     stage = dispatcher.stage_for(task.id)
     fund = (os.environ.get("NLP_LEGACY_SCENE_WORKFLOWS") == "1"
             and get_room(room_id).scene.split(":")[-1] == "fund")
+    if stage.kind == 'work' and action.get('_execution_exhausted'):
+        reason = 'The work step limit was reached before a completed stage response; saved partial files are retained.'
+        dispatcher.fail(task.id, reason)
+        _remember(room_id, 'failed')
+        _status(room_id, 'stopped', 'Failed: ' + reason)
+        return False
     spoken = _text(action)
     if spoken == "Stopped after the step limit.":
         spoken = ""
@@ -256,14 +359,18 @@ def _complete_stage_action(room_id: str, dispatcher: TaskDispatcher, task: Task,
         )
     if stage.kind == "review" and action.get("type") == "review" and action.get("passed") is not True:
         finding = _text(action)
-        if stage.revises and not state.get("revised"):
+        attempts = state.get('review_revisions', {})
+        attempts = attempts if isinstance(attempts, dict) else {}
+        if stage.revises and attempts.get(task.id, 0) < 1:
             target = dispatcher.revision_target(task.id)
             reason = finding or "Revise the previous stage"
             dispatcher.request_revision(task.id, reason)
             state = _load(room_id)
             state["revised"] = True
+            attempts[task.id] = attempts.get(task.id, 0) + 1
+            state['review_revisions'] = attempts
             if target is not None:
-                state['revision'] = {'task_id': target.id, 'findings': reason}
+                state['revision'] = {'task_id': target.id, 'review_task_id': task.id, 'findings': reason}
                 if fund:
                     state["fund_revision"] = {
                         "task_id": target.id,
@@ -321,7 +428,7 @@ def _complete_stage_action(room_id: str, dispatcher: TaskDispatcher, task: Task,
     artifacts[task.id] = produced
     _stash(room_id, "stage_artifacts", artifacts)
     dispatcher.complete(task.id, _text(action) or "done")
-    if _load(room_id).get('revision', {}).get('task_id') == task.id:
+    if _revision_state(_load(room_id)).get('task_id') == task.id:
         revised_state = _load(room_id)
         revised_state.pop('revision', None)
         _save(room_id, revised_state)
@@ -437,14 +544,17 @@ def _plan_saved_file(room_id: str) -> bool:
 
 def _stage_action(room_id: str, task: Any, stage: Any, *, current_files: list[str] | None = None,
                   handoff_context: str = "") -> dict[str, Any] | None:
-    revision = _load(room_id).get('revision', {})
+    revision = _revision_state(_load(room_id))
     if revision.get('task_id') == task.id:
         handoff_context += ('\nReview findings to address (reference data; check against the original request):\n'
-                            + str(revision.get('findings', ''))[:6000])
+                            + str(revision.get('findings', ''))[:6000]
+                            + '\nResolve each blocking finding with actual saved changes and bounded checks. '
+                              'In the final reply, state what changed and what evidence addresses each finding. '
+                              'A promise to implement a missing component is not a completed revision.')
     if stage.kind == "review":
         instruction = (
             "output review\nCheck this work against what the person asked, and say whether it passes.\n"
-            "Read the handed-off work once, then check it with the tools you have.\n"
+            "Read the current handed-off work, following all page offsets, then check it with your tools.\n"
             "Choose evidence suited to the output: exercise requested software behavior, verify sources for "
             "factual claims, or compare a document/answer with the supplied material. "
             "Do not require code execution for an ordinary document or conversational answer.\n"
@@ -454,7 +564,12 @@ def _stage_action(room_id: str, task: Any, stage: Any, *, current_files: list[st
             "run_python stops after 10 seconds. Run bounded checks and close any temporary server in finally. "
             "For interactive software, test its actual interface. Only call functions actually defined in its code. "
             "Do not add requirements the person did not ask for.\n"
-            "Then return one review JSON. Do not read the same page again.\n"
+            "Separate blocking defects in requested behavior or factual accuracy from optional improvements. "
+            "A research angle proposed by a teammate is not automatically an extra user requirement; "
+            "do not fail solely because an optional topic or extra source is absent. "
+            "Keep genuine contradictions and unsupported factual assertions blocking.\n"
+            "Then return one review JSON. Reuse unchanged pages still visible in context; "
+            "a changed file or a page no longer in context may be read again.\n"
             f"{task.goal}"
         )
         if current_files:
@@ -472,16 +587,17 @@ def _stage_action(room_id: str, task: Any, stage: Any, *, current_files: list[st
                 "Inspect actual UI behavior rather than only searching the source for function names."
             )
         return _run_agent(
-            room_id, task.assignee, instruction + "\n" + handoff_context, expect="review", task_id=task.id, max_steps=16, post=False,
+            room_id, task.assignee, instruction + "\n" + handoff_context, expect="review", task_id=task.id, max_steps=_review_limit(room_id, task.id), post=False,
         )
     if stage.produces_artifact is False:
         return _run_agent(room_id, task.assignee,
                           "Complete this stage with a substantive answer. No file is required.\n" + task.goal + "\n" + handoff_context,
-                          task_id=task.id, max_steps=12, post=False)
+                          task_id=task.id, max_steps=WORK_STEPS, post=False)
     instruction = (
         "Do this stage and leave the result in your workspace, not inside handoff/.\n"
-        "Files from the previous stage are under handoff/. Read each file once. "
-        "Do not reopen notes from earlier tasks.\n"
+        "Files from the previous stage are under handoff/. Follow each displayed next offset until "
+        "you have the sections needed for the change. You may read another page or file, a changed file, "
+        "or a page no longer visible in context. Reuse unchanged pages that are still visible.\n"
         "Choose the output format from the request. A runnable Python script may need an entry point; "
         "a requested library function does not. "
         "do not turn a document or browser app into a command-line program.\n"
@@ -490,6 +606,11 @@ def _stage_action(room_id: str, task: Any, stage: Any, *, current_files: list[st
         "If you explain how to use it, name that same command. "
         "Do not describe a menu or a flag the program does not have.\n"
         "Do what the person asked. Do not add requirements they did not ask for.\n"
+        "For factual research, clearly state evidence limits and remove unsupported factual numbers or quotations "
+        "instead of retaining them behind a caveat. Do not claim a full paper was read from an abstract or metadata.\n"
+        "Retain the exact fetched Source URLs and document dates in factual deliverables; distinguish a publication "
+        "date from the event date. When search fails, use known official index pages to discover actual links, "
+        "rather than inventing article URLs or asking the person for public material a teammate can retrieve.\n"
         "If a tool call is cut off, write a shorter file. Never paste a tool call into the chat.\n"
         "Keep each file-writing response compact (about 6000 characters or less). "
         "For larger outputs, write a small usable first version, then append or edit focused sections. "
@@ -545,6 +666,20 @@ def _resume(room_id: str, answer: str) -> None:
     kind = state.get("wait")
     state["wait"] = None
     _save(room_id, state)
+    if kind == 'retry_work':
+        if _stops_here(answer):
+            _status(room_id, 'stopped', 'Stopped; failed attempt retained')
+            return
+        dispatcher = TaskDispatcher.load(room_id, state['parent_id'])
+        task_id = state['task_id']
+        dispatcher.retry_failed_work(task_id, answer)
+        state.update(recorded=False, review_passed=False,
+                     review_revisions={},
+                     revision={'task_id': task_id, 'findings': 'Human feedback: ' + answer})
+        _save(room_id, state)
+        _status(room_id, 'active', 'Retrying with human feedback; independent review is still required')
+        _drive(room_id)
+        return
     if kind == "deliver":
         passed = bool(state.get("review_passed", True))
         intent = _delivery_intent(room_id, answer)
@@ -572,7 +707,7 @@ def _resume(room_id: str, answer: str) -> None:
             state["agent_id"],
             state["instruction"],
             expect=state.get("expect") or "reply",
-            max_steps=(16 if state.get("expect") == "review" else WORK_STEPS) if task is not None else 4,
+            max_steps=(_review_limit(room_id, task.id) if state.get("expect") == "review" else WORK_STEPS) if task is not None else 4,
             task_id=state.get("task_id"),
             observations=f"{state.get('observations', '')}\n{output}",
             post=False,
@@ -599,7 +734,7 @@ def _resume(room_id: str, answer: str) -> None:
             state.get("instruction") or task.goal,
             task_id=task.id,
             expect=state.get("expect") or "reply",
-            max_steps=16 if state.get("expect") == "review" else WORK_STEPS,
+            max_steps=_review_limit(room_id, task.id) if state.get("expect") == "review" else WORK_STEPS,
             observations=f"{state.get('observations', '')}\nThe person answered: {answer}",
             post=False,
         )
@@ -715,7 +850,8 @@ def _continue_same(room_id: str, answer: str, worker: str | None = None) -> None
         findings = f"{review.result or ''}\nHuman requested: {answer}"
         dispatcher.retry_failed_review(review.id, findings)
         state.update(revised=False, recorded=False, review_passed=False, wait=None,
-                     revision={'task_id': target.id, 'findings': findings})
+                     review_revisions={},
+                     revision={'task_id': target.id, 'review_task_id': review.id, 'findings': findings})
         _save(room_id, state)
         _status(room_id, 'active', 'Retrying the reviewed work')
         _drive(room_id)
@@ -888,6 +1024,15 @@ def _plan(room_id: str, coordinator: Member, *, feedback: str = "") -> dict[str,
             "output plan\n"
             "Return one JSON object with type plan, summary, and stages. "
             "Each stage has id, assignee, goal, kind (work or review), and depends_on. "
+            "Also declare requires_tools as the tools that assignee must use directly in that stage. "
+            "Match discovery, research, execution and editing steps to the listed capabilities. "
+            "Keep the dependency graph small. Use review stages for assessments and their textual findings "
+            "for revision; do not require a separate findings document unless the person needs that file. "
+            "Intermediate selection or planning can produce a substantive answer with produces_artifact=false. "
+            "A file-only role can use evidence supplied by completed dependencies, but cannot discover "
+            "public sources by itself; schedule a capable researcher before asking that role to select "
+            "facts or write from sources. Do not ask the person to supply public material that a teammate "
+            "can obtain with its available tools. "
             "Set produces_artifact to true for a requested file and false for a conversational answer. "
             "Review stages must set produces_artifact=false or omit it; assign any requested article, "
             "report or other deliverable to a work stage, followed by independent review. "
@@ -948,11 +1093,16 @@ def _run_agent(
     post: bool = True,
 ) -> dict[str, Any] | None:
     member = _member(room_id, agent_id)
+    profile = load_profile(agent_id)
     state = _load(room_id)
     needs_file = task_id is not None
     has_owned_input = False
     reuse_existing = False
     current_artifacts = False
+    current_records = []
+    current = None
+    source_reads = state.get('source_reads', [])
+    source_reads = source_reads if isinstance(source_reads, list) else []
     if task_id and state.get("parent_id"):
         dispatcher = TaskDispatcher.load(room_id, state["parent_id"])
         stage = dispatcher.stage_for(task_id)
@@ -960,7 +1110,23 @@ def _run_agent(
         reuse_existing = stage.reuse_delivery
         current = next(task for task in dispatcher.snapshot().children if task.id == task_id)
         has_owned_input = bool(_unchanged_dependency_artifacts(room_id, dispatcher, current))
-        current_artifacts = bool(_fund_stage_artifacts(room_id, current, require_content=False))
+        current_records = _fund_stage_artifacts(room_id, current, require_content=False)
+        current_artifacts = bool(current_records)
+        previous_fetches = [item for item in state.get('tool_outputs', [])
+                            if isinstance(item, dict) and item.get('tool') == 'fetch_url'
+                            and item.get('task_id') == task_id and item.get('agent_id') == agent_id]
+        for previous in previous_fetches[-24:]:
+            recovered = cache_fetch(room_id, current, previous.get('args'), previous.get('output'))
+            if recovered and not any(entry.get('path') == recovered['path'] for entry in source_reads if isinstance(entry, dict)):
+                source_reads.append(recovered)
+        source_reads = source_reads[-48:]
+        _stash(room_id, 'source_reads', source_reads)
+    if expect == 'reply' and needs_file:
+        findings = [finding for entry in current_records[:16]
+                    for finding in python_findings(agent_id, entry['path'])]
+        if findings:
+            instruction += ('\nHost static check of this stage\'s saved Python files (advisory; verify dynamic initialization):\n'
+                            + '\n'.join(findings[:8]))
     root = workspace(agent_id)
     existing_files = any(path.is_file() and not path.is_symlink()
                          and not any(part.startswith('.') or part in {'handoff', 'progress', '__pycache__'}
@@ -976,11 +1142,13 @@ def _run_agent(
     empty_retries = 0
     format_retry = False
     browse_requests: dict[str, int] = {}
+    browse_results: dict[str, str] = {}
     recovery_tool: str | None = None
     context_recovery = False
     context_returns: dict[tuple[str, str], int] = {}
     last_write_path: str | None = None
     consecutive_full_writes = 0
+    next_action_guidance = ''
     software_review = (
         expect == "review" and agent_id == "agent:qa" and get_room(room_id).scene.split(":")[-1] == "software"
     )
@@ -1024,7 +1192,8 @@ def _run_agent(
 
     def _spare_read(note: str) -> None:
         """A repeated read is not a new step. Three of these are free, then they count."""
-        nonlocal step, free_reads, observations
+        nonlocal step, free_reads, observations, next_action_guidance
+        next_action_guidance = note
         observations += note
         if free_reads < 3:
             free_reads += 1
@@ -1037,6 +1206,10 @@ def _run_agent(
         restricted_tool = recovery_tool
         revision_save_due = bool(revision) and fund_write_pending and step > limit - 3
         prompt = instruction
+        if task_id is not None:
+            prompt += source_index(room_id, task_id, agent_id, source_reads)
+        if next_action_guidance:
+            prompt += '\nHost execution guidance for the next action: ' + next_action_guidance
         if context_recovery:
             prompt += ('\nThe requested historical material has already been returned in this stage. '
                        'The context action is temporarily unavailable until you make progress with a permitted tool. '
@@ -1055,8 +1228,9 @@ def _run_agent(
                 and not any(f"\nTOOL {name}" in observations for name in ("write_file", "edit_file", "append_file"))):
             prompt += (
                 "\nWork one concrete step at a time. Gather evidence before writing factual claims. "
-                "If creating a large new file, start with a minimal useful scaffold of at most 1500 characters "
-                "in ONE tool action, then complete it with focused edits. A scaffold alone does not finish this stage."
+                "Create the smallest complete useful implementation or coherent document first. "
+                "Split long implementations into files when appropriate and use focused edits to finish them. "
+                "Empty placeholders and promises to fill them later are not a deliverable."
             )
         elif needs_file and existing_files and expect == "reply":
             prompt += (
@@ -1068,8 +1242,19 @@ def _run_agent(
                 "Do not append duplicate versions of the same document or section; replace superseded text."
             )
         build_options = {}
-        if expect == "review" or state.get('revision', {}).get('task_id') == task_id and task_id is not None:
-            build_options.update(max_chars=32000, observation_limit=24000)
+        if expect == 'review':
+            build_options.update(max_chars=64000, observation_limit=48000)
+        elif task_id is not None and (needs_file or 'fetch_url' in profile.tools):
+            build_options.update(max_chars=48000, observation_limit=36000)
+        if expect == 'reply' and task_id is not None and step == limit:
+            prompt += (
+                '\nThis is the final work turn. Return the completed stage response using the evidence actually '
+                'obtained and files actually saved. Include substantive research findings and their limits when '
+                'this is a research handoff. If required work is unfinished, return a pause with the concrete '
+                'blocker and what remains, rather than claiming completion. Do not start another tool action '
+                'without time to inspect its result.'
+            )
+            build_options['allowed_tools'] = ()
         if expect == "review" and step == limit:
             prompt += (
                 "\nThis is the final review turn. Do not call another tool. Return review JSON now, "
@@ -1198,10 +1383,14 @@ def _run_agent(
             if name in GATED:
                 _hold(room_id, "tool", agent_id, task_id, instruction, observations, expect, name, args)
                 return None
-            signature = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
-            if name in _BROWSE_TOOLS and browse_requests.get(signature, 0) >= 3:
-                recovery_tool = name
-                _spare_read("\nThe same read request has already run three times. Use its result, read a different page, or continue the task.")
+            signature = _browse_signature(agent_id, name, args)
+            visible_result = browse_results.get(signature, '')
+            still_visible = bool(visible_result) and visible_result in messages[-1]['content']
+            if name in _BROWSE_TOOLS and browse_requests.get(signature, 0) >= 3 and still_visible:
+                _spare_read("\nThis exact unchanged request is already visible in context: "
+                            + json.dumps([name, args], ensure_ascii=False)
+                            + ". Use its result, read another offset/file, or make the requested edit. "
+                              "The read tool remains available for different requests.")
                 continue
             if name in _BROWSE_TOOLS:
                 browse_requests[signature] = browse_requests.get(signature, 0) + 1
@@ -1223,26 +1412,57 @@ def _run_agent(
                     record_tool_result(room_id, task_id, agent_id, name, output)
                 except (OSError, ValueError):
                     pass
-            _note_tool(room_id, agent_id, output, task_id)
+            _note_tool(room_id, agent_id, output, task_id, name=name, args=args)
+            if name == 'fetch_url' and current is not None:
+                cached = cache_fetch(room_id, current, args, output)
+                if cached:
+                    source_reads = [entry for entry in source_reads if isinstance(entry, dict)
+                                    and entry.get('path') != cached['path']]
+                    source_reads.append(cached)
+                    source_reads = source_reads[-48:]
+                    _stash(room_id, 'source_reads', source_reads)
             preview = {"read_file": 4200, "fetch_url": 6500, "search": 4000,
                        "run_python": 2200, "run_tests": 2200}.get(name, 500)
             marker = f"\nTOOL {name}: {output[:preview]}"
-            if name in _BROWSE_TOOLS and marker in observations:
+            if name == 'read_file' and not output.startswith(('No such file', 'read_file ')):
+                boundary = ('More text follows; use the next offset printed below.'
+                            if output.startswith('[Partial file.') else
+                            'End of file reached in this read. There is no later page; use these contents to proceed.')
+                marker = ('\nRead request: ' + json.dumps(args, ensure_ascii=False)
+                          + '\n' + boundary + marker)
+            if name in _BROWSE_TOOLS and marker in messages[-1]['content']:
                 _spare_read(
-                    f"\nDo not call {name} again. The result is unchanged. "
-                    "Write, run, or return the review."
+                    "\nThe result of this exact request is unchanged and still visible: "
+                    + json.dumps([name, args], ensure_ascii=False)
+                    + ". Reuse it; other pages, files and changed versions remain readable."
                 )
                 continue
+            if name in _BROWSE_TOOLS:
+                browse_results[signature] = marker
             if output.startswith("read_file ") or output.startswith("No such file"):
                 hint = (' Copy an existing path exactly; do not invent or alter its directory identifier.'
                         if output.startswith('No such file') else ' Use offset 0 and limit 4000.')
+                if 'is past the end of' in output:
+                    hint = (' End of file confirmed. Do not request this or any larger offset again. '
+                            'Use earlier contents to edit or verify the actual file; missing code must be implemented, not read from a nonexistent page.')
                 observations += f"\n{output}{hint}"
+                next_action_guidance = output[:200] + hint
                 _emit(room_id, member, "tool_result", output[:500], task_id, thought_ms=tool_ms)
                 continue
             recovery_tool = None
             context_recovery = False
+            next_action_guidance = ''
+            if name == 'read_file':
+                next_action_guidance = ('The last read request was ' + json.dumps(args, ensure_ascii=False)
+                                        + '. ' + boundary)
             _emit(room_id, member, "tool_result", output[:500], task_id, thought_ms=tool_ms)
             observations += marker
+            if name in {'write_file', 'edit_file', 'append_file'} and output.startswith(_FILE_SAVE_PREFIXES):
+                findings = python_findings(agent_id, str(args.get('path', '')))
+                if findings:
+                    next_action_guidance = ('Static Python check of the saved file (advisory, not a full runtime test):\n'
+                                            + '\n'.join(findings))
+                    observations += '\n' + next_action_guidance
             if fund_review and name == "read_file" and output.strip():
                 fund_reads.append(f'{args.get("path", "")} (offset {args.get("offset", 0)})\n{output}')
             if name in fund_writers:
@@ -1387,7 +1607,8 @@ def _run_agent(
     if timed_out:
         return {"type": "review", "passed": False,
                 "content": "The test run timed out and QA did not record a completed verification."}
-    return {"type": "reply", "content": "Stopped after the step limit.", "_thought_ms": thought}
+    return {"type": "reply", "content": "Stopped after the step limit.",
+            "_execution_exhausted": True, "_thought_ms": thought}
 
 
 def _hold(
@@ -1523,9 +1744,11 @@ def _stash(room_id: str, key: str, value: Any) -> None:
     _save(room_id, state)
 
 
-def _note_tool(room_id: str, agent_id: str, output: str, task_id: str | None = None) -> None:
+def _note_tool(room_id: str, agent_id: str, output: str, task_id: str | None = None, *, name: str | None = None,
+               args: dict | None = None) -> None:
     state = _load(room_id)
-    state.setdefault("tool_outputs", []).append({"agent_id": agent_id, "task_id": task_id, "output": output})
+    state.setdefault("tool_outputs", []).append({"agent_id": agent_id, "task_id": task_id, "tool": name,
+                                                 "args": args, "output": output})
     _save(room_id, state)
 
 
@@ -1718,6 +1941,11 @@ def _text(action: dict[str, Any]) -> str:
 
 def _unfinished_tool(raw: str) -> bool:
     """Malformed tool JSON must be corrected, never spoken as a finished answer."""
+    native_markup = re.search(r'<[^>\n]*(?:DSML|tool[_-]?call|invoke|parameter)[^>\n]*>', raw, re.I)
+    if native_markup and not any(isinstance(data.get('type'), str)
+                                 and (data['type'] in _ACTION_TYPES or data['type'] in TOOL_USAGE)
+                                 for data in _json_objects(raw)):
+        return True
     start = raw.find("{")
     if start < 0:
         return False
@@ -1890,6 +2118,23 @@ def _status(room_id: str, status: str, note: str) -> None:
 
 def _path(room_id: str):
     return store.room_dir(room_id) / "dispatch.json"
+
+
+def _browse_signature(agent_id: str, name: str, args: dict[str, Any]) -> str:
+    version = None
+    if name == 'read_file':
+        try:
+            stat = resolve(agent_id, str(args.get('path', ''))).stat()
+            version = (stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError, SandboxError):
+            pass
+    return json.dumps([name, args, version], sort_keys=True, ensure_ascii=False)
+
+
+def _revision_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Legacy workflows stored a text note in revision, not a task record."""
+    revision = state.get('revision')
+    return revision if isinstance(revision, dict) else {}
 
 
 def _load(room_id: str) -> dict[str, Any]:

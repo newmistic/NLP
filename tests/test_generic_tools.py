@@ -70,8 +70,8 @@ def test_repeated_identical_reads_require_a_different_next_action(monkeypatch):
         if turns <= 4:
             action = {'type': 'tool', 'name': 'read_file', 'args': {'path': 'note.md'}}
         elif turns == 5:
-            assert 'read_file is unavailable for this turn' in messages[1]['content']
-            assert '- read_file:' not in messages[0]['content']
+            assert 'exact unchanged request' in messages[1]['content']
+            assert '- read_file:' in messages[0]['content']
             action = {'type': 'tool', 'name': 'edit_file', 'args': {'path': 'note.md', 'old': 'draft', 'new': 'complete'}}
         else:
             action = {'type': 'reply', 'content': 'Completed the note.'}
@@ -87,6 +87,74 @@ def test_repeated_identical_reads_require_a_different_next_action(monkeypatch):
     orch._run_agent('room_private_coder', 'agent:coder', 'Complete the note.', max_steps=8, post=False)
     assert calls.count('read_file') <= 3
     assert run_path.read_text(encoding='utf-8') == 'complete'
+
+
+def test_duplicate_page_does_not_disable_other_pages_or_a_changed_file(monkeypatch):
+    path = workspace('agent:coder') / 'long.txt'
+    path.write_text('A' * 4000 + 'SECOND PAGE', encoding='utf-8')
+    calls, turns = [], 0
+    original = orch.run_tool
+
+    def run(agent, name, args, **kwargs):
+        calls.append((name, args.get('offset', 0)))
+        return original(agent, name, args, **kwargs)
+
+    def model(messages, *args, **kwargs):
+        nonlocal turns
+        turns += 1
+        assert '- read_file:' in messages[0]['content']
+        if turns <= 4:
+            action = {'type': 'tool', 'name': 'read_file', 'args': {'path': 'long.txt'}}
+        elif turns == 5:
+            action = {'type': 'tool', 'name': 'read_file', 'args': {'path': 'long.txt', 'offset': 4000}}
+        elif turns == 6:
+            assert 'SECOND PAGE' in messages[1]['content']
+            action = {'type': 'tool', 'name': 'edit_file', 'args': {'path': 'long.txt', 'old': 'SECOND PAGE', 'new': 'UPDATED PAGE'}}
+        elif turns == 7:
+            action = {'type': 'tool', 'name': 'read_file', 'args': {'path': 'long.txt'}}
+        else:
+            action = {'type': 'reply', 'content': 'The changed file and second page were read.'}
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    monkeypatch.setattr(orch, 'run_tool', run)
+    orch._run_agent('room_private_coder', 'agent:coder', 'Update the second page.', max_steps=12, post=False)
+    assert ('read_file', 4000) in calls
+    assert calls[-1] == ('read_file', 0)
+    assert path.read_text(encoding='utf-8').endswith('UPDATED PAGE')
+
+
+def test_file_update_keeps_earlier_pages_in_the_work_context(monkeypatch):
+    from src.task_dispatcher import TaskDispatcher
+    room = 'room_group_software'
+    dispatcher = TaskDispatcher(room)
+    group = dispatcher.create({'type': 'plan', 'summary': 'Update a long source file', 'stages': [
+        {'id': 'update', 'assignee': 'agent:dev', 'goal': 'Read and update source.txt.',
+         'kind': 'work', 'depends_on': [], 'produces_artifact': True},
+        {'id': 'verify', 'assignee': 'agent:qa', 'goal': 'Verify the change.',
+         'kind': 'review', 'depends_on': ['update']},
+    ]})
+    task = dispatcher.start_next()
+    orch._save(room, {'parent_id': group.parent.id})
+    path = workspace('agent:dev') / 'source.txt'
+    path.write_text('FIRST PAGE ANCHOR ' + 'x' * 15980, encoding='utf-8')
+    turn = 0
+
+    def model(messages, *args, **kwargs):
+        nonlocal turn
+        turn += 1
+        if turn <= 4:
+            action = {'type': 'tool', 'name': 'read_file', 'args': {'path': 'source.txt', 'offset': (turn-1)*4000}}
+        elif turn == 5:
+            assert 'FIRST PAGE ANCHOR' in messages[1]['content']
+            action = {'type': 'tool', 'name': 'edit_file', 'args': {'path': 'source.txt', 'old': 'FIRST PAGE ANCHOR', 'new': 'UPDATED ANCHOR'}}
+        else:
+            action = {'type': 'reply', 'content': 'Saved the source update.'}
+        return iter([json.dumps(action)])
+
+    monkeypatch.setattr(orch, 'iter_content', model)
+    orch._run_agent(room, 'agent:dev', task.goal, task_id=task.id, max_steps=8, post=False)
+    assert path.read_text(encoding='utf-8').startswith('UPDATED ANCHOR')
 
 
 def test_repeated_progress_requests_must_lead_to_a_concrete_action(monkeypatch):
@@ -196,6 +264,32 @@ def test_closed_but_invalid_tool_json_is_retried_without_becoming_a_chat_message
     orch._run_agent('room_private_coder', 'agent:coder', 'Save the note.', max_steps=4)
     assert (workspace('agent:coder') / 'note.md').read_text(encoding='utf-8') == 'Verified note.'
     assert not any('"type":"tool"' in message.content for message in api.list_messages('room_private_coder'))
+
+
+@pytest.mark.parametrize('fragment', ['{}</DSML parameter></DSML invoke></DSML calls>',
+                                    '<tool_call>{"name":"delete_file","arguments":{"path":"note.md"}}</tool_call>'])
+def test_native_tool_markup_cannot_become_a_successful_reply_or_execute(fragment, monkeypatch):
+    turns = 0
+    def model(messages, *args, **kwargs):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            return iter([fragment])
+        if turns == 2:
+            assert 'did not execute' in messages[1]['content']
+            action = {'type': 'tool', 'name': 'write_file', 'args': {'path': 'note.md', 'content': 'Actual saved result.'}}
+        else:
+            action = {'type': 'reply', 'content': 'Saved note.md.'}
+        return iter([json.dumps(action)])
+    monkeypatch.setattr(orch, 'iter_content', model)
+    orch._run_agent('room_private_coder', 'agent:coder', 'Save a note.', max_steps=5)
+    assert (workspace('agent:coder')/'note.md').read_text(encoding='utf-8') == 'Actual saved result.'
+    assert all('DSML' not in m.content and '<tool_call>' not in m.content for m in api.list_messages('room_private_coder'))
+
+
+def test_markup_quoted_inside_a_valid_reply_is_not_a_tool_action():
+    raw = json.dumps({'type': 'reply', 'content': 'The <parameter> tag is part of this example.'})
+    assert not orch._unfinished_tool(raw)
 
 
 def test_saving_a_markdown_scaffold_does_not_instruct_the_agent_to_finish(monkeypatch):

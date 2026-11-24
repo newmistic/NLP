@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import inspect
 import os
 import sys
 from pathlib import Path
@@ -15,7 +16,7 @@ if str(ROOT) not in sys.path:
 import streamlit as st
 
 from src.models import InvalidRoom, Member, NotMember, RoomNotFound, RoomPaused
-from src.orchestrator import request_stop, running, set_live, start_job
+from src.orchestrator import can_retry_failed, reopen_failed, request_stop, running, set_live, start_job
 from src.session.api import (
     FUND,
     NEWSROOM,
@@ -480,6 +481,11 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+if not {'unsafe_allow_javascript', 'width'} <= set(inspect.signature(st.html).parameters):
+    st.error(f'This Python environment has Streamlit {st.__version__}; the application requires Streamlit 1.66.1 or newer.')
+    st.code('.\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt\n'
+            '.\\.venv\\Scripts\\python.exe -m streamlit run src/ui/app.py', language='powershell')
+    st.stop()
 st.markdown(f"<style>{(HERE / 'style.css').read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
 if not os.environ.get("PYTEST_CURRENT_TEST"):
     _install_nav()
@@ -511,6 +517,10 @@ if not selected:
     )
     st.stop()
 room = get_room(selected)
+if room.kind == 'group' and can_retry_failed(room.id):
+    if st.sidebar.button('Continue failed task', help='Add feedback, retry the existing task, and review the changed work again.'):
+        if reopen_failed(room.id):
+            st.rerun()
 show_history = _param("panel") == "history"
 
 if room.kind == "private":

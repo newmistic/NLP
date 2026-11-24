@@ -16,6 +16,41 @@ from src.sandbox import set_agent_root, workspace
 from src.session import api, store
 
 
+def test_redirected_windows_console_can_print_source_symbols_without_aborting(monkeypatch):
+    import io
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding='gbk')
+    with monkeypatch.context() as patch:
+        patch.setattr(run_midtest.sys, 'stdout', stream)
+        run_midtest._configure_console()
+        print('Campus area: 12 m²; research: α → β', file=stream, flush=True)
+    assert buffer.getvalue().decode('utf-8').splitlines() == ['Campus area: 12 m²; research: α → β']
+
+
+def test_evidence_export_survives_a_brief_windows_reader_lock(tmp_path, monkeypatch):
+    from pathlib import Path
+    destination = tmp_path / 'evidence.json'
+    destination.write_text('{"status":"old"}', encoding='utf-8')
+    replace_file = Path.replace
+    attempts = 0
+
+    def replace(source, target):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            assert json.loads(destination.read_text(encoding='utf-8'))['status'] == 'old'
+            error = PermissionError('reader holds destination')
+            error.winerror = 5
+            raise error
+        return replace_file(source, target)
+
+    monkeypatch.setattr(Path, 'replace', replace)
+    monkeypatch.setattr(store.time, 'sleep', lambda _: None)
+    run_midtest._write_json(destination, {'status': 'new'})
+    assert attempts == 3
+    assert json.loads(destination.read_text(encoding='utf-8')) == {'status': 'new'}
+
+
 def _software_materials() -> dict[str, str]:
     rows = ["| Agent ID | Role |", "|---|---|"]
     sections = []

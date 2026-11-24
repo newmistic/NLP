@@ -5,6 +5,9 @@ from __future__ import annotations
 import html
 import json
 import re
+import ssl
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -22,6 +25,7 @@ _CONTENT_SECTIONS = {"announcements", "articles", "blog", "events", "news", "new
 _INDEX_PAGES = _CONTENT_SECTIONS | {"archive", "calendar", "index", "list", "listing", "search"}
 _PAGE_LINKS = "\n\nLinks on this page:\n"
 _METADATA_NOTE = "Bibliographic metadata, not the full article text."
+_ABSTRACT_NOTE = 'Abstract and bibliographic landing page; not the full paper text.'
 _MEDIA_SUFFIXES = (".gif", ".jpg", ".jpeg", ".mp4", ".png", ".svg", ".webm", ".webp")
 _NON_CONTENT = re.compile(
     r"<(script|style|noscript|nav|footer|aside|form|svg)\b[^>]*>.*?</\1\s*>", re.I | re.S,
@@ -42,14 +46,26 @@ def _http_url(value: str) -> bool:
 
 def _download(url: str, timeout: int) -> tuple[str, str, str]:
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        body = response.read(_MAX_PAGE_BYTES)
+    deadline = time.monotonic() + timeout
+    for attempt in range(3):
         try:
-            decoded = body.decode(charset, errors="replace")
-        except LookupError:
-            decoded = body.decode("utf-8", errors="replace")
-        return decoded, response.geturl(), response.headers.get_content_type()
+            with urllib.request.urlopen(request, timeout=max(.1, deadline - time.monotonic())) as response:
+                charset = response.headers.get_content_charset() or "utf-8"
+                body = response.read(_MAX_PAGE_BYTES)
+                try:
+                    decoded = body.decode(charset, errors="replace")
+                except LookupError:
+                    decoded = body.decode("utf-8", errors="replace")
+                return decoded, response.geturl(), response.headers.get_content_type()
+        except (OSError, urllib.error.URLError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            transient = (isinstance(reason, (TimeoutError, ConnectionError, ssl.SSLEOFError))
+                         or isinstance(exc, urllib.error.HTTPError) and exc.code in {429, 502, 503, 504})
+            remaining = deadline - time.monotonic()
+            if not transient or attempt == 2 or remaining <= .3:
+                raise
+            time.sleep(min(.25 * (attempt + 1), remaining / 2))
+    raise OSError('Source request did not complete')
 
 
 class _Links(HTMLParser):
@@ -121,6 +137,7 @@ def discovery_links(output: str) -> list[tuple[str, str]]:
 
 def has_source_text(output: str) -> bool:
     return (output.startswith("Source: ") and _PAGE_LINKS not in output and _METADATA_NOTE not in output
+            and _ABSTRACT_NOTE not in output
             and bool(output.partition("\n\n")[2].strip()))
 
 
@@ -138,12 +155,15 @@ def _page_links(links: list[tuple[str, str]], base: str) -> list[tuple[str, str]
     return [(label, url) for _, label, url in sorted(ranked, key=lambda result: result[0], reverse=True)]
 
 
-def _article_preview(text: str) -> str:
-    if len(text) <= ARTICLE_TEXT_LIMIT:
-        return text
-    notice = "\n\n[Page text continues beyond this preview.]"
-    prefix = text[:ARTICLE_TEXT_LIMIT - len(notice)]
-    return prefix.rsplit(" ", 1)[0] + notice
+def _article_preview(text: str, offset: int = 0, limit: int = ARTICLE_TEXT_LIMIT) -> str:
+    if offset >= len(text):
+        return f'[End of page text: {len(text)} characters; no text at offset {offset}.]'
+    if len(text) - offset <= limit:
+        return text[offset:] + ('\n\n[End of page text.]' if offset else '')
+    prefix = text[offset:offset + limit - 110]
+    next_offset = offset + len(prefix)
+    notice = f'[Page text continues beyond this preview. Continue with fetch_url offset={next_offset}.]\n'
+    return notice + prefix
 
 
 def _relevant_links(links: list[tuple[str, str]], query: str) -> list[tuple[str, str]]:
@@ -223,11 +243,16 @@ def search(query: str) -> str:
     return "No usable search results. " + ". ".join(errors)
 
 
-def fetch(url: str) -> str:
+def fetch(url: str, *, offset: int = 0, limit: int = ARTICLE_TEXT_LIMIT) -> str:
     if not url.strip():
         return "Missing a URL"
     if not _http_url(url.strip()):
         return "URL must start with http:// or https://"
+    if type(offset) is not int or offset < 0:
+        return 'fetch_url offset must be a non-negative integer'
+    if type(limit) is not int or limit < 256:
+        return 'fetch_url limit must be an integer of at least 256 characters'
+    limit = min(limit, ARTICLE_TEXT_LIMIT)
     try:
         page, final_url, media_type = _download(url.strip(), timeout=15)
     except (OSError, ValueError) as exc:
@@ -242,12 +267,12 @@ def fetch(url: str) -> str:
             if isinstance(fields.get('abstract'), str):
                 fields['abstract'] = _plain(fields['abstract'])
             text = json.dumps(fields, ensure_ascii=False, indent=2)
-            return f'Source: {final_url}\n\n{_METADATA_NOTE}\n{_article_preview(text)}'
+            return f'Source: {final_url}\n\n{_METADATA_NOTE}\n{_article_preview(text, offset, limit)}'
         except (ValueError, KeyError, TypeError):
             return 'Fetch failed: invalid bibliographic metadata'
     if media_type == "text/plain":
         text = " ".join(page.split())
-        return f"Source: {final_url}\n\n{_article_preview(text)}" if text else "Page had no readable text"
+        return f"Source: {final_url}\n\n{_article_preview(text, offset, limit)}" if text else "Page had no readable text"
     if media_type not in {"text/html", "application/xhtml+xml"}:
         return f"Fetch failed: unsupported content type {media_type}"
 
@@ -279,8 +304,17 @@ def fetch(url: str) -> str:
     index = (home_page and (bool(candidates) or not articles) or len(articles) > 1
              or path.rsplit("/", 1)[-1].casefold() in _INDEX_PAGES)
     if index:
+        if offset:
+            return 'Fetch failed: this is a discovery index; follow its article links rather than paginating it'
         text = text[:1600] + _PAGE_LINKS + (candidates or "No candidate pages found.")
     else:
-        text = _article_preview(text)
+        text = _article_preview(text, offset, limit)
     name = f"\nTitle: {title[:180]}" if title else ""
+    parts = urllib.parse.urlsplit(final_url)
+    if parts.hostname in {'arxiv.org', 'www.arxiv.org', 'export.arxiv.org'} and parts.path.startswith('/abs/'):
+        name += '\n' + _ABSTRACT_NOTE
+        html_links = _result_lines([(label, link) for label, link in parser.links
+                                    if 'html' in label.casefold()], budget=1000)
+        if html_links:
+            name += '\nHTML full-text links actually present on this page:\n' + html_links
     return f"Source: {final_url}{name}\n\n{text}"

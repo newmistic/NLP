@@ -10,6 +10,16 @@ from src.sandbox import set_agent_root
 from src.session import store
 
 
+def test_unsupported_html_runtime_shows_setup_instructions_instead_of_crashing(monkeypatch):
+    import streamlit
+    monkeypatch.setattr(streamlit, 'html', lambda body: None)
+    app_path = Path(__file__).resolve().parents[1] / 'src' / 'ui' / 'app.py'
+    app = AppTest.from_file(str(app_path)).run(timeout=30)
+    assert not app.exception
+    assert 'requires Streamlit 1.66.1 or newer' in app.error[0].value
+    assert '.venv' in app.code[0].value
+
+
 def _fake(messages: list[dict[str, str]]) -> str:
     user = messages[1]["content"]
     if "output plan" in user:

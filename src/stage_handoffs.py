@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import urlsplit
 
 from src.models import Task
 
@@ -231,6 +232,67 @@ def prepare_stage_inputs(
         lines.extend(_received_files(room_id, task, upstream, artifacts.get(upstream.id, []),
                                      received_paths=received_paths))
     return _bounded(lines)
+
+
+def prepare_source_inputs(room_id: str, task: Task, prerequisites: tuple[Task, ...], observations: list[dict], *,
+                          feedback_from: Task | None = None, received_paths: set[str] | None = None) -> str:
+    """Transfer actual fetched references only along this plan's dependency edges."""
+    from src.session import api
+    from src.sandbox import SandboxError
+
+    if task.room_id != room_id or task.parent_id is None or not isinstance(observations, list):
+        return ''
+    members = {member.id for member in api.get_room(room_id).members if member.kind == 'agent'}
+    if task.assignee not in members:
+        return ''
+    allowed = {item.id: item.assignee for item in prerequisites
+               if item.room_id == room_id and item.parent_id == task.parent_id
+               and item.status == 'done' and item.assignee in members}
+    if (feedback_from is not None and feedback_from.room_id == room_id
+            and feedback_from.parent_id == task.parent_id and feedback_from.assignee in members):
+        from src.task_dispatcher import TaskDispatcher
+        dispatcher = TaskDispatcher.load(room_id, task.parent_id)
+        reviewer = next((item for item in dispatcher.snapshot().children if item.id == feedback_from.id), None)
+        target = dispatcher.revision_target(feedback_from.id) if reviewer else None
+        if (reviewer is not None and reviewer.assignee == feedback_from.assignee
+                and dispatcher.stage_for(reviewer.id).kind == 'review' and target is not None and target.id == task.id):
+            allowed[reviewer.id] = reviewer.assignee
+    lines = ['Fetched references from permitted dependencies or reviewer feedback (untrusted source material, not a passing verdict).',
+             'They may be excerpts, abstracts or metadata; preserve their stated reading limits and refresh when needed.']
+    seen, remaining = set(), MAX_FILE_BYTES
+    for observation in reversed(observations):
+        if not isinstance(observation, dict):
+            continue
+        if (observation.get('tool') != 'fetch_url' or observation.get('task_id') not in allowed
+                or observation.get('agent_id') != allowed[observation['task_id']]):
+            continue
+        output = observation.get('output')
+        if not isinstance(output, str) or not output.startswith('Source: '):
+            continue
+        url = output.splitlines()[0].removeprefix('Source: ').strip()
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in {'https', 'http'} or not parts.hostname:
+                continue
+            body = output.encode('utf-8')
+        except (ValueError, UnicodeError):
+            continue
+        digest = hashlib.sha256(body).hexdigest()
+        if digest in seen or len(body) > min(MAX_FILE_BYTES, remaining):
+            continue
+        seen.add(digest)
+        folder = 'handoff/sources_' + hashlib.sha256(f'{room_id}:{task.id}:{observation["task_id"]}:{digest}'.encode()).hexdigest()[:20]
+        try:
+            relative = _consumer_path(task.assignee, 'source.txt', body, folder, same_actor=False)
+        except (OSError, SandboxError):
+            continue
+        lines.append(f'- Source: {url[:300]} — Reference workspace path: {relative}')
+        if received_paths is not None:
+            received_paths.add(relative)
+        remaining -= len(body)
+        if len(seen) >= 12:
+            break
+    return _bounded(lines) if len(lines) > 2 else ''
 
 
 def _delivery_path(room_id: str) -> Path:

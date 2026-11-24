@@ -25,7 +25,7 @@ _TEXT_ARGUMENTS = {
 
 TOOL_USAGE = {
     "search": '{"query":"搜索关键词"}',
-    "fetch_url": '{"url":"http(s) 地址"}',
+    "fetch_url": '{"url":"http(s) 地址","offset":0,"limit":6000}，offset 为可选正文字符偏移，limit 可选，256–6000 字符；长正文按返回的下一页偏移量继续读取',
     "read_file": '{"path":"工作区相对路径","offset":0,"limit":4000}，offset 为可选字符偏移，limit 为可选字符数',
     "write_file": '{"path":"工作区相对路径","content":"完整文件内容"}',
     "append_file": '{"path":"工作区相对路径","content":"追加内容"}',
@@ -64,6 +64,9 @@ def run(agent_id: str, name: str, args: dict[str, Any], approved: bool = False) 
         if name == "search":
             return _search(str(args.get("query", "")))
         if name == "fetch_url":
+            if 'offset' in args or 'limit' in args:
+                return web_sources.fetch(str(args.get('url', '')), offset=args.get('offset', 0),
+                                         limit=args.get('limit', web_sources.ARTICLE_TEXT_LIMIT))
             return _fetch(str(args.get("url", "")))
         if name == "read_file":
             return _read(agent_id, str(args.get("path", "")), args.get("offset", 0),
@@ -302,6 +305,8 @@ def _git(agent_id: str, *args: str) -> subprocess.CompletedProcess[str]:
         cwd=workspace(agent_id),
         capture_output=True,
         text=True,
+        encoding='utf-8',
+        errors='replace',
         timeout=20,
         check=False,
     )
@@ -309,8 +314,12 @@ def _git(agent_id: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _git_commit(agent_id: str, message: str) -> str:
     try:
-        _git(agent_id, "init")
-        _git(agent_id, "add", "-A")
+        initialized = _git(agent_id, "init")
+        if initialized.returncode:
+            return 'Git init failed: ' + (initialized.stdout + initialized.stderr).strip()[:1800]
+        staged = _git(agent_id, "add", "-A")
+        if staged.returncode:
+            return 'Git add failed: ' + (staged.stdout + staged.stderr).strip()[:1800]
         result = _git(
             agent_id,
             "-c",

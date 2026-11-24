@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from src.models import CONTENT_LIMIT, InvalidRoom, Room, RoomPaused, Task
+from src.agents import load_profile
 from src.qa_feedback import QA_STRATEGIES, plan_qa_timing
 
 
@@ -167,6 +168,13 @@ def _parse_stages(raw: Any, room: Room) -> tuple[Stage, ...]:
         assignee = item.get("assignee")
         if not isinstance(assignee, str) or assignee not in agents:
             raise DispatchError(f"Stage {stage_id} must be assigned to an agent in this group")
+        required = item.get('requires_tools', [])
+        if not isinstance(required, list) or any(not isinstance(tool, str) for tool in required):
+            raise DispatchError(f'Stage {stage_id} requires_tools must be a list of tool names')
+        missing = set(required) - set(load_profile(assignee).tools) if required else set()
+        if missing:
+            raise DispatchError(f'Stage {stage_id}: {assignee} lacks required tools {sorted(missing)}; '
+                                'assign a capable member or add an upstream evidence stage')
         goal = _require_goal(item.get("goal"), f"Stage {stage_id} goal")
         depends_on = item.get("depends_on")
         if (not isinstance(depends_on, list)
@@ -535,6 +543,28 @@ class TaskDispatcher:
             task.status = 'running'
             self.api.upsert_task(task)
             return self.request_revision(task_id, reason, target_id=target_id)
+
+    def retry_failed_work(self, task_id: str, reason: str) -> TaskGroup:
+        """Retry one failed work stage after explicit human feedback, preserving its goal."""
+        with self._lock:
+            self._writable_room()
+            group = self.snapshot()
+            task = group.children[self._index(group, task_id)]
+            stage = self.stage_for(task_id)
+            affected = _descendants(stage.id, group.stages) | {stage.id}
+            if (group.parent.status != 'failed' or task.status != 'failed' or stage.kind != 'work'
+                    or any(other.status == 'failed' and self.stage_for(other.id).id not in affected
+                           for other in group.children)):
+                raise DispatchError('Only the failed work branch can retry')
+            self.inputs_for(task_id)
+            reason = _require_text(reason, 'Human retry request')
+            group.parent.status, group.parent.result = 'running', reason
+            self.api.upsert_task(group.parent)
+            for other in group.children:
+                if self.stage_for(other.id).id in affected:
+                    other.status, other.result = 'pending', None
+                    self.api.upsert_task(other)
+            return self.snapshot()
 
     def continue_with(self, instruction: str, assignee: str, reviewer: str | None, *,
                       produces_artifact: bool | None = None) -> TaskGroup:

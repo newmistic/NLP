@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -169,7 +170,7 @@ def _write_json(path: Path, value: dict) -> None:
     with temporary.open("w", encoding="utf-8") as stream:
         json.dump(value, stream, ensure_ascii=False, indent=2)
         stream.write("\n")
-    temporary.replace(path)
+    store._replace(temporary, path)
 
 
 def _matching_report(directory: Path, request: Message) -> dict | None:
@@ -290,6 +291,7 @@ def _task_evidence(run_root: Path, scenario: Scenario, index: int, request: Mess
     result = {"task_number": index, "title": task.title, "request_id": request.id,
               "workflow_status": "unrecorded", "workflow_success": None, "artifacts": [],
               "quality_status": "unverified"}
+    result['guided_mode'] = os.environ.get('NLP_GUIDED_DEMO') == '1'
     try:
         report = _matching_report(directory, request)
     except EvaluationError as exc:
@@ -380,14 +382,25 @@ def run_scenario(scenario: Scenario, run_root: Path, human: Member, *, credentia
     return tasks
 
 
+def _configure_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if reconfigure is not None:
+            reconfigure(encoding='utf-8', errors='replace')
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("materials", type=Path, help="teacher's ZIP or extracted materials folder")
     parser.add_argument("--scenario", choices=("all", *SCENARIOS), default="all")
     parser.add_argument("--check-materials", action="store_true", help="check the example files and list role tools offline")
     parser.add_argument("--root", type=Path, default=ROOT / "data" / "results" / "midtest")
     parser.add_argument("--preferences", type=Path, help="JSON mapping scenario IDs to user-confirmed preferences")
+    parser.add_argument('--guided', action='store_true', help='offer human feedback and retry after a failed work stage; retain the failed attempt')
     args = parser.parse_args(argv)
+    if args.guided:
+        os.environ['NLP_GUIDED_DEMO'] = '1'
     try:
         scenarios = load_scenarios(args.materials, args.scenario)
         preferences = json.loads(args.preferences.read_text(encoding="utf-8")) if args.preferences else {}

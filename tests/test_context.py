@@ -186,6 +186,50 @@ def test_large_accumulated_tool_outputs_are_trimmed_not_current_instruction():
     assert "LATEST RESULT" in prompt[1]["content"]
 
 
+def test_current_tool_observation_follows_short_historical_previews():
+    from src.models import Member
+    post_message(ROOM, Member(AGENT, 'agent', 'Coder'), 'tool_result',
+                 '[Partial file. Continue with read_file offset=4000.] OLD PREVIEW')
+    current = 'CURRENT COMPLETE PAGE: End of file reached. Use the current contents.'
+    prompt = build(AGENT, ROOM, 'Update the file.', observations=current)
+    content = prompt[1]['content']
+    assert 'OLD PREVIEW' in content
+    assert content.index('OLD PREVIEW') < content.index('CURRENT COMPLETE PAGE')
+    assert content.endswith(current)
+
+
+def test_earlier_human_scope_survives_tool_flood_and_later_generic_feedback():
+    post_message(ROOM, HUMAN, 'task', 'Prepare the news package.')
+    earlier = post_message(ROOM, HUMAN, 'chat', 'Omit the optional sidebar and keep a concise complete brief.')
+    for _ in range(15):
+        post_message(ROOM, Member(AGENT, 'agent', 'Coder'), 'tool_result', 'Long source excerpt. '*80)
+    post_message(ROOM, HUMAN, 'chat', 'Address the remaining findings and finish.')
+    content = build(AGENT, ROOM, 'Continue the current work.', window=1)[1]['content']
+    assert earlier.content in content
+    assert 'Address the remaining findings' in content
+    assert 'Prepare the news package.' in content
+
+
+def test_new_task_does_not_inherit_previous_tasks_human_scope():
+    post_message(ROOM, HUMAN, 'task', 'Prepare the old package.')
+    post_message(ROOM, HUMAN, 'chat', 'OLD TASK SCOPE ONLY')
+    post_message(ROOM, HUMAN, 'chat', 'Finish the old task.')
+    post_message(ROOM, HUMAN, 'task', 'Answer a different new question.')
+    content = build(AGENT, ROOM, 'Answer the new question.', window=1)[1]['content']
+    assert 'OLD TASK SCOPE ONLY' not in content
+    assert '同一任务先前人的补充' not in content
+
+
+def test_long_prior_clarifications_keep_references_within_budget():
+    post_message(ROOM, HUMAN, 'task', 'Prepare a concise report.')
+    previous = [post_message(ROOM, HUMAN, 'chat', f'Scope {i}: '+ 'Details. '*450) for i in range(3)]
+    post_message(ROOM, HUMAN, 'chat', 'CURRENT DECISION: finish the concise version.')
+    prompt = build(AGENT, ROOM, 'CURRENT STAGE', window=1, max_chars=7000)
+    assert sum(len(message['content']) for message in prompt) <= 7000
+    assert 'CURRENT DECISION' in prompt[1]['content']
+    assert f'message:{previous[-1].id}' in prompt[1]['content']
+
+
 def test_multi_format_review_can_retain_source_and_final_files_within_a_larger_budget():
     evidence = 'PRIMARY SOURCE\n' + 'S' * 10000 + '\nFINAL FORMAT\n' + 'F' * 10000
     prompt = build(AGENT, ROOM, 'Compare the final formats against the source.',
