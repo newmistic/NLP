@@ -282,6 +282,12 @@ def test_completed_failed_attempt_can_be_reopened_for_visible_human_feedback(roo
     assert parent.status == 'done'
 
 
+def test_retry_check_ignores_dispatch_state_without_parent(rooms):
+    room = 'room_group_newsroom'
+    orch._save(room, {'parent_id': 'task_missing'})
+    assert not orch.can_retry_failed(room)
+
+
 @pytest.mark.parametrize('required', [['search'], ['nonexistent_tool'], 'search'])
 def test_stage_tool_requirements_are_checked_before_any_work_runs(rooms, required):
     from src.task_dispatcher import DispatchError, TaskDispatcher

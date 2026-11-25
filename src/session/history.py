@@ -32,6 +32,7 @@ def start_new_chat(room_id: str) -> bool:
             _archive(room_id, messages)
         store.save_messages(room_id, [])
         store.save_tasks(room_id, [])
+        (store.room_dir(room_id) / "dispatch.json").unlink(missing_ok=True)
         room.pause = None
         room.status = "active"
         room.updated_at = now_iso()
@@ -58,6 +59,7 @@ def open_history(room_id: str, conv_id: str) -> bool:
         path.unlink()
         _forget(room_id, conv_id)
         store.save_tasks(room_id, [])
+        (store.room_dir(room_id) / "dispatch.json").unlink(missing_ok=True)
         room.pause = None
         room.status = "active"
         room.updated_at = now_iso()

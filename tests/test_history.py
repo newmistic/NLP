@@ -20,9 +20,12 @@ def test_new_chat_archives_messages_and_clears_pause(tmp_path: Path):
             task_id=None,
             pending_action={"action": "clarify"},
         )
+        dispatch = store.room_dir("room_private_planner") / "dispatch.json"
+        dispatch.write_text('{"parent_id": "task_missing"}', encoding="utf-8")
         assert start_new_chat("room_private_planner")
         assert list_messages("room_private_planner") == []
         assert get_room("room_private_planner").pause is None
+        assert not dispatch.exists()
         saved = list_history("room_private_planner")
         assert len(saved) == 1
         assert saved[0]["title"] == "记住这个方案"
@@ -31,10 +34,12 @@ def test_new_chat_archives_messages_and_clears_pause(tmp_path: Path):
         assert start_new_chat("room_private_planner") is False
         assert len(list_history("room_private_planner")) == 1
         post_message("room_private_planner", human, "chat", "这是新的一轮")
+        dispatch.write_text('{"parent_id": "task_missing"}', encoding="utf-8")
         assert open_history("room_private_planner", saved[0]["id"])
         restored_live = list_messages("room_private_planner")
         assert restored_live[0].content == "记住这个方案"
         assert get_room("room_private_planner").pause is None
+        assert not dispatch.exists()
         titles = [item["title"] for item in list_history("room_private_planner")]
         assert "记住这个方案" not in titles
         assert "这是新的一轮" in titles

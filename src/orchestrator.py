@@ -263,6 +263,8 @@ def _retry_candidate(room_id: str) -> tuple[TaskDispatcher, Task] | None:
     parent_id = _load(room_id).get('parent_id')
     if not parent_id:
         return None
+    if not any(task.id == parent_id and task.parent_id is None for task in list_tasks(room_id)):
+        return None
     dispatcher = TaskDispatcher.load(room_id, parent_id)
     group = dispatcher.snapshot()
     if group.parent.status != 'failed':
