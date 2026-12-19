@@ -1,121 +1,134 @@
-# 可进化多智能体协作系统
+# Evolving Multi-Agent Collaboration System
 
-NLP 期末项目。人下达任务后，几个分工不同的智能体可以私聊，也可以在同一个群里把任务做完。它们各自查资料、改文件、跑代码，遇到没说清的地方或关键操作就停下来问人，并把做过的成败留成经验，下次同类任务接着用。
+English · [简体中文](README.zh-CN.md)
 
-现在仓库里是一套能跑的演示，也是大家共用的接口。四个场景各自有四个单聊和一个群，记录互不相通。
+This NLP final project lets agents with distinct roles collaborate on tasks assigned by a human in private chats or a shared group chat. Agents can research, edit files, and run code within their assigned workspaces. They pause when they need clarification or approval for a key operation, and record what worked and what failed so they can draw on that experience in later tasks.
 
-| 场景 | 群 | 角色 | 任务 1 | 任务 2 |
+The repository provides a runnable demo and a shared interface for the project team. Each scenario has four private chats and one group chat, with separate records for each room.
+
+| Scenario | Group chat | Roles | Task 1 | Task 2 |
 | --- | --- | --- | --- | --- |
-| 软件开发 | Software team | 技术负责人、软件开发人员、测试工程师、发布经理 | 会议室预订系统 | 房间使用情况仪表盘 |
-| 新闻编辑室 | Newsroom | 总编辑、记者、事实核查员、编辑 | 初始新闻报道 | 事实核查：AI 写作检测器 |
-| 证券投资基金 | Fund team | 基金经理、投资研究分析师、风险经理、市场专员 | 模拟投资方案 | 半导体行业分析幻灯片 |
-| 项目组 | All agents | Planner、Researcher、Coder、Reviewer | 人在群里下达 | 同一群里接着做 |
+| Software development | Software team | Technical Lead, Software Developer, Test Engineer, Release Manager | Meeting room booking system | Room usage dashboard |
+| Newsroom | Newsroom | Editor-in-Chief, Reporter, Fact-Checker, Editor | News report | Fact-check AI-writing detectors |
+| Securities investment fund | Fund team | Fund Manager, Investment Research Analyst, Risk Manager, Marketing Specialist | Simulated investment proposal | HTML slide deck on the future of the semiconductor industry |
+| Project team | All agents | Planner, Researcher, Coder, Reviewer | Assign a task in the group chat | Continue in the same group chat |
 
-模型用 `.env` 里的 HKGAI 或 DeepSeek，两套不要同时打开。
+## Setup
 
-群聊默认由协调角色根据本次请求生成阶段和依赖，不按房间名称直接套用报道或投资提案流程。角色身份、工具权限和独立验收要求仍然保留。原新闻、基金专用流程仅在服务器环境变量 `NLP_LEGACY_SCENE_WORKFLOWS=1` 时启用，供兼容旧演示使用；正常运行无需设置。
-
-交接只传递本任务依赖阶段保存的文件快照和结果。后续任务需要沿用已确认的交付时，由计划中的 `reuse_delivery` 声明；历史交付作为基线，不能替代当前待审核的版本。保存文件、审核通过和确认交付是分开的状态，缺少文件或明确审核结论时不会记为成功。普通问答可以通过 `produces_artifact=false` 直接回答。
-
-执行工具实际创建或修改的工作区文本文件也会进入待审核快照。最终 `reply` 可以用 `artifacts` 数组明确选择现有交付文件；路径仍受工作区、格式和大小限制。部分更新会保留内容与已验收版本一致的依赖文件，未经记录的变动不会作为旧版依赖自动带入。
-
-消息、任务、暂停和页面的说明见 [会话说明](docs/session.md)。
-
-## 分工
-
-| 人 | 模块 | 负责 |
-| --- | --- | --- |
-| A | Session + Communication | 单聊、群聊、消息、暂停恢复和页面 |
-| B | Context + Memory + Evolution | 上下文、长短期记忆、经验总结和更新 |
-| C | Tools + Sandbox | 搜索、文件、代码执行、Git 和权限隔离 |
-| D | Orchestrator + Skills + Evaluation | 调度、任务拆解、场景配置和性能评测 |
-
-## 目录
-
-```
-├── agents/                      # 四个场景的身份、记忆、工作目录
-├── src/
-│   ├── models.py                # 消息、任务、工具返回
-│   ├── session/                 # 房间、消息、暂停、历史
-│   ├── orchestrator.py          # 单聊和群聊的推进
-│   ├── task_dispatcher.py       # 群任务的阶段、依赖和状态
-│   ├── context.py               # 组装提示词
-│   ├── memory.py                # 长期经验，mem_*.md
-│   ├── evolution.py             # 任务结束后写经验
-│   ├── progress.py              # 把任务进度写进提示词
-│   ├── tools.py                 # 搜索、网页、文件、Python、Git
-│   ├── sandbox.py               # 工作目录隔离
-│   ├── llm.py                   # HKGAI 或 DeepSeek 调用
-│   └── ui/                      # Streamlit 页面
-├── docs/
-│   ├── session.md               # 会话、消息、暂停和页面
-│   └── memory-evolution.md      # 上下文、记忆和经验更新
-├── scripts/
-│   ├── verify_memory.py         # 用真实模型抽查记忆读取
-│   └── verify_recovery.py       # 失败经验读取与真实工具执行联调
-└── tests/
-    └── fixtures/                # 消息、任务、工具返回的示例
-```
-
-每个房间有 `room.json`、`messages.jsonl`、`tasks.jsonl`。
-
-## 环境
-
-用 `requirements.txt`：
+Use Python 3.11 or later. From the repository root in PowerShell, set up the environment with pip.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-copy .env.example .env
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-或用 `uv sync`：
+If you use uv, run the following commands.
 
 ```powershell
 uv sync
-copy .env.example .env
+.\.venv\Scripts\Activate.ps1
+Copy-Item .env.example .env
 ```
 
-`.env` 里有 HKGAI 和 DeepSeek 两套。用哪一套就保留那一套，把另一套整段注释掉。仓库只提交 `.env.example`。
+Configure either HKGAI or DeepSeek in `.env` and comment out the entire block for the unused provider. The repository tracks the template at [`.env.example`](.env.example).
 
-## 运行
+## Run the app and tests
 
 ```powershell
 streamlit run src/ui/app.py
 ```
 
-第一次打开是空白页。点左侧一个名字才进入那个房间。侧边栏按 Software、Newsroom、Fund、Project 分开。
+The main pane is blank when the app first opens. Select a room from the sidebar under Software, Newsroom, Fund, or Project. See the [session guide (Chinese)](docs/session.md) for group chat, messages, pauses, and delivery confirmation.
 
 ```powershell
 pytest
 ```
 
-测试不读取 API 密钥。群聊怎么试、暂停和交付怎么走，见 [会话说明](docs/session.md)。
+The test suite runs without API keys. Browser behavior checks require Playwright and an available Chromium browser. If Chrome is already installed, set `$env:NLP_BROWSER_CHANNEL = 'chrome'` to use it. When no browser is available, the runner marks HTML slide checks as unverified.
 
-浏览器行为检查需要额外安装 `playwright` 和可用的 Chromium 浏览器。已安装 Chrome 时，可以设置 `$env:NLP_BROWSER_CHANNEL = 'chrome'` 使用它。没有可用浏览器时，HTML 幻灯片检查会标记为未验证，不计为通过。
+## Run the classroom examples
 
-老师原始材料保留在本地，检查与运行入口分别为：
+Pass the instructor's local ZIP archive or the extracted materials directory to the runner. The first command checks the materials offline. The second runs all classroom scenarios.
 
 ```powershell
 python scripts/run_midtest.py Mid_Test.zip --check-materials
 python scripts/run_midtest.py Mid_Test.zip --scenario all
 ```
 
-运行中的澄清和交付确认需要输入答复；没有答复时保留部分记录。`--preferences` 可读取按场景名组织的 JSON，将已确认偏好作为单独发言加入，保留老师任务原文。结果保存在 `data/results`，包含失败和未验证状态，退出码不会把未完成的独立检查算作成功。
+Respond to prompts for clarification and delivery confirmation during the run. If the session ends while awaiting a reply, the runner retains the partial records. Use `--preferences` with a JSON file keyed by scenario ID to add confirmed preferences as separate messages and preserve the instructor's original prompts. The default output directory is `data/results/midtest/`. Results record failures and unverified checks, and the command exits successfully only when workflows and independent checks pass.
 
-需要展示人工反馈与修订时，可显式运行 `python scripts/run_midtest.py Mid_Test.zip --scenario all --guided`。工作阶段失败后，输入反馈会重试原阶段，输入 `no` 则保留失败并结束该项；修订后的文件仍需独立审核。此模式不自动填写反馈、不修改老师题目，结果中的 `guided_mode` 会标明开启状态。普通运行不加此参数。页面使用同一能力时，在启动服务前设置 `$env:NLP_GUIDED_DEMO = '1'`。
+To demonstrate human feedback and revision, use guided mode.
 
-已经停止的失败任务也可在页面点击 `Continue failed task`，补充反馈后继续原任务。打开反馈入口本身不改变失败结论；实际修改和审核通过后才能重新确认交付。计划可用 `requires_tools` 声明每一步需要直接使用的工具；分派给缺少这些工具的角色时，会拒绝该计划并要求协调角色修正。只负责编辑的角色应先收到上游研究材料。
+```powershell
+python scripts/run_midtest.py Mid_Test.zip --scenario all --guided
+```
 
-长文件和网页正文按工具返回的下一页偏移量继续读取；`fetch_url` 支持可选的 `offset` 和 `limit`。文献元数据在分页后仍明确标为元数据，不等于读过全文。重复读取限制仅针对当前上下文中仍可见的相同请求；不同文件、不同分页、已修改版本和被裁掉的材料仍可读取。文件工作和审核使用较大的材料预算，审核动作数按实际文件分页数有界分配。每个审核阶段每轮最多自动修订一次，新的人类反馈开启新一轮；不能因为前面某次审核已经修订过，就跳过后续阶段自己的修订。
+After a failed work stage, enter feedback to retry the same stage or enter `no` to record the failure and end that item. Revised files still require independent review. Guided mode uses the feedback you enter, keeps the instructor's original prompt, and records the setting in `guided_mode`. For the same behavior in the app, set `$env:NLP_GUIDED_DEMO = '1'` before starting Streamlit.
 
-保存 Python 文件后会提供只读的语法和未定义全局名称提示；它不执行代码，也不替代运行测试或独立审核。开发、测试和发布角色可以在自己的工作区使用 `git_commit`、`git_push`；推送仍须人工许可，工作区没有远端时不会自动推送到项目主仓库。
+In the app, select **Continue failed task** to resume an existing failed task with feedback. The task retains its failed status when the feedback form opens. Confirm delivery again after the changes pass review.
 
-研究阶段实际抓取的来源记录会沿当前计划的依赖关系提供给后续角色，审核者查到的来源也可随明确的修订关系返回作者。参考文件放在接收角色的 `handoff/` 下，不作为最终产物导出；元数据、摘要和正文片段的标签会保留。其他任务、其他角色伪装的输出以及被改写的参考文件不会自动作为来源交接。
+## How group tasks work
 
-研究步骤即使只交接文字，也保留较大的来源材料窗口。工作步骤最后一轮会要求总结实际完成的内容；若持续调用工具直到次数耗尽，保留已有文件并标记未完成，不会把停止提示当作成功结果传给下一步。开启人工引导后可补充反馈继续。
+### Planning, handoffs, and delivery
 
-同一步骤实际抓取的网页片段另存为工作区内的原文缓存，并保留 URL、网页偏移量、下一页偏移量与文件位置的索引。正文被上下文裁掉时可重新读取对应缓存；网页偏移量与缓存文件偏移量分别处理。索引按房间、任务和角色隔离，修改过的缓存不会继续引用，缓存也不作为最终交付文件。
+The coordinating agent plans stages and dependencies from the current request. The plan respects role identities, tool permissions, and independent review requirements. Set the server environment variable `NLP_LEGACY_SCENE_WORKFLOWS=1` only when running an older demo that needs the dedicated newsroom or fund workflows.
 
-同一任务较早的人类补充会在后续反馈时继续保留，冲突时以较新的决定为准；较长内容保留节选与完整消息引用。新任务单独确定补充范围，历史确认也不授予新的工具权限。
+A plan can use `requires_tools` to declare which tools an assignee must use directly at a stage. If the assignee lacks any required tool, the dispatcher rejects the plan and asks the coordinator to revise it. Roles assigned to editing should receive research materials from upstream stages.
+
+Handoffs carry saved file snapshots and results from the current task's dependency stages. When a later task needs approved files, its plan declares `reuse_delivery`. The approved files provide the baseline, and reviewers assess the current version independently. Saving files, passing review, and confirming delivery are separate states. A successful delivery requires the expected files and an explicit review verdict. For ordinary questions, set `produces_artifact=false` to answer directly.
+
+Workspace text files created or changed by execution tools also enter the review snapshot. The final `reply` can use an `artifacts` array to select existing deliverables subject to workspace, format, and size limits. Partial updates keep dependency files whose contents still match the approved versions. Unrecorded edits are excluded from automatic reuse.
+
+Each review stage can trigger one automatic revision per round. New human feedback opens a new round, and each later review stage can still trigger its own revision. Earlier human clarifications remain available during later feedback on the same task, with newer decisions taking precedence when they conflict. Longer clarifications retain excerpts and references to the full messages. Each new task establishes which clarifications apply and uses its own tool authorizations.
+
+### Research sources and tool use
+
+Read long files and webpages using the next offset reported by the tool. `fetch_url` accepts optional `offset` and `limit` arguments. Bibliographic metadata stays labeled as metadata across pages. Duplicate-read limits apply only to identical requests whose results are still visible in context. Other files, other pages, updated versions, and trimmed material can be read as needed. File work and reviews have a larger material budget. Each review stage gets a bounded action budget based on how many file pages it needs to read.
+
+Sources fetched during research follow the current plan's dependencies. Sources found by a reviewer can reach the author through an explicit revision link. Reference files are placed in the receiving role's `handoff/` directory and excluded from delivery exports. Metadata, abstracts, and body excerpts keep their labels. Automatic source handoffs accept material from the current task, verify its originating role, and reject modified reference files.
+
+Fetched webpage excerpts are also cached in the workspace for the stage that retrieved them. The index records the URL, webpage offset, next webpage offset, and file location so an agent can reread excerpts trimmed from context. Webpage offsets and cache file offsets are tracked separately. The index is scoped by room, task, and role. Modified cache files are excluded from lookups, and cached files are excluded from delivery exports.
+
+Research stages retain a larger source window even when they hand off only text. On the last turn of a work stage, the agent is asked to summarize what it actually finished. If the agent uses all remaining turns on tool calls, the system keeps the saved files and marks the stage incomplete. Downstream stages receive results only from completed work. Guided mode allows a person to add feedback and continue.
+
+Saving a Python file triggers read-only checks for syntax errors and undefined global names. Running tests and obtaining independent review are separate steps. Development, QA, and release roles can use `git_commit` and `git_push` in their own workspaces. Pushing requires human approval and a configured remote in that workspace.
+
+## Team responsibilities
+
+| Member | Module | Responsibilities |
+| --- | --- | --- |
+| A | Session + Communication | Private and group chats, messages, pause and resume, UI |
+| B | Context + Memory + Evolution | Context, short- and long-term memory, lessons learned and memory updates |
+| C | Tools + Sandbox | Search, file operations, code execution, Git, permission isolation |
+| D | Orchestrator + Skills + Evaluation | Scheduling, task decomposition, scenario configuration, performance evaluation |
+
+## Repository layout
+
+```text
+├── agents/                      # Role profiles, memory, and workspaces for the four scenarios
+├── src/
+│   ├── models.py                # Messages, tasks, and tool results
+│   ├── session/                 # Rooms, messages, pauses, and history
+│   ├── orchestrator.py          # Private and group chat workflows
+│   ├── task_dispatcher.py       # Group task stages, dependencies, and state
+│   ├── context.py               # Prompt assembly
+│   ├── memory.py                # Long-term experience in mem_*.md
+│   ├── evolution.py             # Experience recorded after tasks
+│   ├── progress.py              # Task progress included in prompts
+│   ├── tools.py                 # Search, web, files, Python, and Git
+│   ├── sandbox.py               # Workspace isolation
+│   ├── llm.py                   # HKGAI and DeepSeek calls
+│   └── ui/                      # Streamlit UI
+├── docs/
+│   ├── session.md               # Sessions, messages, pauses, and UI
+│   └── memory-evolution.md      # Context, memory, and experience updates
+├── scripts/
+│   ├── verify_memory.py         # Checks memory retrieval with a live model
+│   └── verify_recovery.py       # Checks failure recall and recovery with live tool runs
+└── tests/
+    └── fixtures/                # Example messages, tasks, and tool results
+```
+
+Each room has a `room.json`, a `messages.jsonl`, and a `tasks.jsonl` file.
